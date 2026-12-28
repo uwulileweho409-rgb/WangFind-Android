@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.WangFind" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101514</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:colorAccent">#7ADBD0</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

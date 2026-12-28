@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">望寻</string>
+    <color name="brand">#075D58</color>
+    <style name="Theme.WangFind" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F7FAF9</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:colorAccent">@color/brand</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>
