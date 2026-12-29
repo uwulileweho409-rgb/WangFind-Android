@@ -193,8 +193,12 @@ internal class RenderHarness(
                     sample.reading = tick()
                     val list = if (dir == null) {
                         index.search(sample.query, sort, 73)
+                    } else if (sample.live) {
+                        // The Files surface reads a real one-level directory.
+                        browser.displayPage(dir, listOf(volume), sort, false, 73, 0, forceLive = true)
                     } else {
-                        browser.page(dir, listOf(volume), sort, false, 73, 0, sample.live)
+                        // Keep the synthetic SQLite-only case as a historical control.
+                        browser.page(dir, listOf(volume), sort, false, 73, 0)
                     }
                     sample.fetched = tick()
                     val rows = list.take(72).toMutableList()
@@ -215,7 +219,7 @@ internal class RenderHarness(
                 sample.firstStem = loaded.items.first().name.substringBeforeLast('.')
                 sample.rows = loaded.items.size
                 sample.ready = tick()
-                state.value = Frame(loaded, sample)
+                state.value = Frame(loaded.copy(listingGeneration = sample.started), sample)
             } catch (failure: Exception) {
                 sample.abort(failure)
             }

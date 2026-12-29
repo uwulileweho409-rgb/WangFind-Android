@@ -29,6 +29,7 @@ import com.wangfind.android.ui.Confirm
 import com.wangfind.android.ui.Hint
 import com.wangfind.android.ui.Section
 import com.wangfind.android.ui.SpacingTokens
+import com.wangfind.android.ui.TargetChangeFeedback
 import com.wangfind.android.ui.Tool
 import com.wangfind.android.ui.WangFindApp
 import com.wangfind.android.ui.WangFindTheme
@@ -42,14 +43,14 @@ internal fun Workspace(state: UiState, overlay: Overlay, model: MainModel) {
             val second = state.granted && overlay.dual && state.page == Page.FILES && !state.picking
             val sideBySide = maxWidth >= 720.dp || maxWidth >= 600.dp && maxWidth > maxHeight
             when {
-                !second -> WangFindApp(state, model::act)
+                !second -> WangFindApp(state) { model.actFrom(state.accessSession, it, state) }
                 sideBySide -> Row(Modifier.fillMaxSize()) {
-                    Box(Modifier.weight(1.1f)) { WangFindApp(state, model::act) }
+                    Box(Modifier.weight(1.1f)) { WangFindApp(state) { model.actFrom(state.accessSession, it, state) } }
                     VerticalDivider()
                     Box(Modifier.weight(1f)) { OtherPane(state, overlay, model) }
                 }
                 else -> Column(Modifier.fillMaxSize()) {
-                    Box(Modifier.weight(1.8f)) { WangFindApp(state, model::act) }
+                    Box(Modifier.weight(1.8f)) { WangFindApp(state) { model.actFrom(state.accessSession, it, state) } }
                     HorizontalDivider()
                     Box(Modifier.weight(1f)) { OtherPane(state, overlay, model) }
                 }
@@ -146,7 +147,8 @@ private fun ResolveCollision(conflict: Collision, resolve: (String?) -> Unit) {
 @Composable
 private fun TaskList(model: MainModel) {
     val tasks by model.tasks.rows.collectAsStateWithLifecycle()
-    val retry by model.tasks.retry.collectAsStateWithLifecycle()
+    // Capture the ticket displayed by this composition, never read a later failure on click.
+    val retry = model.tasks.retry.collectAsStateWithLifecycle().value
     ModalBottomSheet(
         onDismissRequest = model::closeTasks,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -160,9 +162,12 @@ private fun TaskList(model: MainModel) {
                     Tool(Icons.Default.Close, "关闭任务列表", model::closeTasks)
                 }
             }
-            if (retry != null) item {
-                TextButton(onClick = model.tasks::retryLast, modifier = Modifier.padding(horizontal = SpacingTokens.sm)) {
-                    Text("重试未完成的${retry?.title.orEmpty()}操作")
+            if (retry != null) item(key = "retry-${retry.id}") {
+                TextButton(
+                    onClick = { model.act(Action.Retry(retry.id)) },
+                    modifier = Modifier.padding(horizontal = SpacingTokens.sm),
+                ) {
+                    Text("重试未完成的${retry.command.title}操作")
                 }
             }
             if (tasks.isEmpty()) item { Hint("当前没有文件任务") }
@@ -181,21 +186,59 @@ private fun TaskList(model: MainModel) {
 }
 
 @Composable
+internal fun AlternatePasteControls(
+    state: UiState, pane: Overlay,
+    propose: (Action.Paste) -> AlternatePaste?, paste: (AlternatePaste) -> Unit
+) {
+    val available = AlternatePaste.available(state, pane)
+    val request = Action.Paste(state, pane.alternate, pane.directoryTarget)
+    // Keep the previous target for one comparison, never for a new clipboard or folder.
+    var pending by remember(state.accessSession, request.path, request.clipboardRevision,
+        request.count, request.cut) { mutableStateOf<AlternatePaste?>(null) }
+    val move = pending
+    if (move != null && move.request == request) {
+        key(move) {
+            fun close() { if (pending === move) pending = null }
+            DisposableEffect(Unit) { onDispose { close() } }
+            Confirm(
+                "移动 ${move.entries.size} 项？",
+                "目标文件夹\n${displayText(move.request.path)}\n\n移动成功后，原位置将不再保留这些项目。跨存储移动会将原件放入原存储的回收站。",
+                "移动", ::close, enabled = available, entries = move.entries
+            ) {
+                if (pending === move) {
+                    close()
+                    paste(move)
+                }
+            }
+        }
+    } else {
+        if (move != null) SideEffect { pending = null }
+        if (pane.error == null) {
+            TargetChangeFeedback(move?.request?.target, pane.directoryTarget, state.accessSession)
+        }
+    }
+    if (state.clipboard > 0 && pane.error == null && !pane.loading && pane.directoryTarget == null) {
+        Hint("无法确认目标文件夹，请重新选择")
+    } else if (state.clipboard > 0) key(request) {
+        Button(
+            enabled = available,
+            onClick = {
+                val proposal = propose(request)
+                if (proposal != null) {
+                    if (request.cut) pending = proposal else paste(proposal)
+                }
+            }, modifier = Modifier.fillMaxWidth()
+                .padding(horizontal = SpacingTokens.md, vertical = SpacingTokens.xs)
+        ) {
+            Text(if (state.cut) "移动 ${state.clipboard} 项到此处" else "复制 ${state.clipboard} 项到此处")
+        }
+    }
+}
+
+@Composable
 private fun OtherPane(state: UiState, pane: Overlay, model: MainModel) {
     val path = pane.alternate
     val parent = File(path).parent
-    val available = AlternatePaste.available(state, pane)
-    var pending by remember(path, state.clipboard, state.cut) { mutableStateOf<AlternatePaste?>(null) }
-    pending?.let { move ->
-        Confirm(
-            "移动 ${move.entries.size} 项？",
-            "目标文件夹\n${displayText(move.path)}\n\n移动成功后，原位置将不再保留这些项目。跨存储移动会将原件放入原存储的回收站。",
-            "移动", { pending = null }, enabled = available, entries = move.entries
-        ) {
-            pending = null
-            model.pasteToAlternate(move)
-        }
-    }
     val hideFiles = pane.error != null || pane.loading && pane.neighbors.isEmpty()
     val scale = LocalDensity.current.fontScale
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -251,18 +294,7 @@ private fun OtherPane(state: UiState, pane: Overlay, model: MainModel) {
                     }
                 }
             }
-            if (state.clipboard > 0) Button(
-                enabled = available,
-                onClick = {
-                    val proposal = model.proposeAlternatePaste(path, state.cut)
-                    if (proposal != null) {
-                        if (proposal.cut) pending = proposal else model.pasteToAlternate(proposal)
-                    }
-                }, modifier = Modifier.fillMaxWidth()
-                    .padding(horizontal = SpacingTokens.md, vertical = SpacingTokens.xs)
-            ) {
-                Text(if (state.cut) "移动 ${state.clipboard} 项到此处" else "复制 ${state.clipboard} 项到此处")
-            }
+            AlternatePasteControls(state, pane, model::proposeAlternatePaste, model::pasteToAlternate)
         }
     }
 }

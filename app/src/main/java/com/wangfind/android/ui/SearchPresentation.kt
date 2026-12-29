@@ -61,7 +61,11 @@ internal class SearchFrame {
             is Action.ApplyFilter -> if (action.filter != state.filter) invalidate()
             is Action.Order -> if (action.sort != state.sort) invalidate()
             Action.ToggleHidden -> invalidate()
-            is Action.Do, is Action.Browse, is Action.Select, is Action.SelectAll,
+            // A dialog owns its selection, including when the next page is empty.
+            // Only stale search contexts or unbound rows during loading are blocked.
+            is Action.Do -> if (!current || (accepted == null &&
+                (state.loading || !state.error.isNullOrBlank()) && action.entries.any { it.identity.isBlank() })) return
+            is Action.Browse, is Action.Select, is Action.SelectAll,
             Action.FinishPicking, Action.More -> if (!current ||
                 ((state.loading || !state.error.isNullOrBlank()) && accepted !== state.items)
             ) return

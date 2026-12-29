@@ -1,9 +1,11 @@
 package com.wangfind.android.ops
 
+import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.Channels
 import java.nio.channels.FileChannel
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -93,43 +95,143 @@ internal class ZipFiles(private val fs: SafeFiles, private val limits: ZipLimits
         }
     }
 
-    // Check the end record before ZipFile allocates its central-directory structures.
-    private fun preflight(path: Path) {
-        val tail = FileChannel.open(path, READ, NOFOLLOW_LINKS).use { channel ->
-            val length = minOf(channel.size(), 65_557L).toInt()
-            val buffer = ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN)
-            channel.position(channel.size() - length)
-            while (buffer.hasRemaining()) ensure(channel.read(buffer) > 0, "ZIP 读取中断")
-            buffer
+    private data class CentralDirectory(
+        val start: Long, val bytes: Long, val footer: Long, val size: Long, val count: Int
+    )
+
+    // Limit the directory before ZipFile allocates it. Use its physical end to allow a prefixed ZIP.
+    private fun preflight(path: Path): CentralDirectory =
+        FileChannel.open(path, READ, NOFOLLOW_LINKS).use { channel ->
+            val size = channel.size()
+            val length = minOf(size, 65_557L + 20).toInt() // comment, EOCD and optional ZIP64 locator
+            val tail = ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN)
+            channel.position(size - length)
+            while (tail.hasRemaining()) ensure(channel.read(tail) > 0, "ZIP 读取中断")
+            fun u16(i: Int) = tail.getShort(i).toInt() and 0xffff
+            for (i in length - 22 downTo 0) {
+                if (tail.getInt(i) != 0x06054b50 || i + 22 + u16(i + 20) != length) continue
+                requireZip(u16(i + 4) == 0 && u16(i + 6) == 0 && u16(i + 8) == u16(i + 10),
+                    "暂不支持分卷 ZIP")
+                val bytes = tail.getInt(i + 12).toLong() and 0xffffffffL
+                val records = u16(i + 10)
+                requireZip(records <= limits.entries && bytes <= 32L * 1024 * 1024, "ZIP 目录过大")
+                requireZip(bytes >= records * 46L, "ZIP 目录记录不完整")
+                val end = size - length + i
+                val offset = tail.getInt(i + 16).toLong() and 0xffffffffL
+                // The last central-directory comment can itself contain a locator signature.
+                // Ordinary and prefixed ZIPs do not have a ZIP64 end record.
+                if (offset + bytes != end && i >= 20 && tail.getInt(i - 20) == 0x07064b50 &&
+                    tail.getInt(i - 16) == 0 && tail.getInt(i - 4) == 1) {
+                    val position = tail.getLong(i - 12)
+                    if (position in bytes..(end - 76)) {
+                        val header = ByteBuffer.allocate(56).order(ByteOrder.LITTLE_ENDIAN)
+                        channel.position(position)
+                        while (header.hasRemaining()) ensure(channel.read(header) > 0, "ZIP 读取中断")
+                        if (header.getInt(0) == 0x06064b50 && header.getLong(4) == end - 32 - position) {
+                            requireZip(header.getInt(16) == 0 && header.getInt(20) == 0 &&
+                                header.getLong(24) == records.toLong() && header.getLong(32) == records.toLong() &&
+                                header.getLong(40) == bytes, "ZIP64 目录不一致")
+                            return@use CentralDirectory(position - bytes, bytes, end - 20, size, records)
+                        }
+                    }
+                }
+                requireZip(end >= bytes, "ZIP 目录位置无效")
+                return@use CentralDirectory(end - bytes, bytes, end, size, records)
+            }
+            throw ArchiveRuleException("ZIP 文件不完整")
         }
-        fun u16(i: Int) = tail.getShort(i).toInt() and 0xffff
-        for (i in tail.capacity() - 22 downTo 0) {
-            if (tail.getInt(i) != 0x06054b50 || i + 22 + u16(i + 20) != tail.capacity()) continue
-            requireZip(u16(i + 4) == 0 && u16(i + 6) == 0 && u16(i + 8) == u16(i + 10),
-                "暂不支持分卷 ZIP")
-            val bytes = tail.getInt(i + 12).toLong() and 0xffffffffL
-            val records = u16(i + 10)
-            requireZip(records <= limits.entries && bytes <= 32L * 1024 * 1024, "ZIP 目录过大")
-            requireZip(bytes >= records * 46L, "ZIP 目录记录不完整")
-            return
+
+    // Metadata and paths alone cannot distinguish an in-place edit restored to its old time.
+    // Read the bounded directory (names, sizes, CRCs) from disk, without reusing ZipFile's cache.
+    private fun directoryStamp(path: Path, before: BasicFileAttributes, task: OpTask): ByteArray {
+        val changed = "压缩包在解压期间发生变化，请重新选择"
+        ensure(before.matches(fs.check(path).stat()), changed)
+        val central = preflight(path)
+        val trailer = central.size - central.footer
+        ensure(central.size == before.size() && trailer in 22L..65_577L, changed)
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileChannel.open(fs.check(path), READ, NOFOLLOW_LINKS).use { file ->
+            ensure(file.size() == central.size, changed)
+            val buffer = ByteBuffer.allocate(64 * 1024)
+            fun read(start: Long, length: Long) {
+                file.position(start)
+                var remaining = length
+                while (remaining > 0) {
+                    task.check()
+                    buffer.clear()
+                    buffer.limit(minOf(buffer.capacity().toLong(), remaining).toInt())
+                    val n = file.read(buffer)
+                    ensure(n > 0, changed)
+                    digest.update(buffer.array(), 0, n)
+                    remaining -= n
+                }
+            }
+            read(central.start, central.bytes)
+            if (central.start + central.bytes != central.footer) read(central.start + central.bytes, 56)
+            read(central.footer, trailer)
+            ensure(file.size() == central.size, changed)
         }
-        throw ArchiveRuleException("ZIP 文件不完整")
+        ensure(before.matches(fs.check(path).stat()), changed)
+        return digest.digest()
     }
 
-    private fun <T> open(archive: File, body: (ZipFile) -> T): T {
+    /**
+     * ZipFile can share an old directory with a reader still holding the same file key
+     * and time. Compare each entry against the current on-disk record in order. Comparing
+     * just a set of names would miss two entries that exchanged names. Keep memory
+     * independent of the number of items. ZipFile still handles decompression and ZIP64 sizes.
+     */
+    private class CurrentEntries(private val input: DataInputStream, central: CentralDirectory) {
+        private val head = ByteBuffer.allocate(46).order(ByteOrder.LITTLE_ENDIAN)
+        private val scratch = ByteArray(4096)
+        private var remaining = central.bytes
+        private fun u16(at: Int) = head.getShort(at).toInt() and 0xffff
+        private fun u32(at: Int) = head.getInt(at).toLong() and 0xffffffffL
+
+        fun confirm(entry: ZipEntry) {
+            val changed = "压缩包目录已更新，请关闭旧预览后重试"
+            requireZip(remaining >= head.capacity(), changed)
+            input.readFully(head.array())
+            val length = u16(28)
+            val extra = u16(30) + u16(32)
+            remaining -= head.capacity() + length + extra
+            requireZip(remaining >= 0 && length in 1..scratch.size && head.getInt(0) == 0x02014b50 &&
+                u16(10) == entry.method && u32(16) == entry.crc &&
+                (u32(20) == entry.compressedSize || u32(20) == 0xffffffffL) &&
+                (u32(24) == entry.size || u32(24) == 0xffffffffL), changed)
+            input.readFully(scratch, 0, length)
+            val name = entry.name.toByteArray(Charsets.UTF_8)
+            requireZip(name.size == length && name.indices.all { name[it] == scratch[it] }, changed)
+            var left = extra
+            while (left > 0) {
+                val n = minOf(left, scratch.size)
+                input.readFully(scratch, 0, n)
+                left -= n
+            }
+        }
+    }
+
+    private fun <T> open(archive: File, body: (ZipFile, CurrentEntries) -> T): T {
         val path = fs.source(archive)
         val before = path.stat()
         ensure(before.isRegularFile, "请选择 ZIP 文件")
-        preflight(path)
-        val result = ZipFile(fs.check(path).toFile()).use {
-            ensure(it.size() <= limits.entries, "ZIP 条目过多")
-            body(it)
+        val central = preflight(path)
+        val result = ZipFile(fs.check(path).toFile()).use { zip ->
+            ensure(zip.size() <= limits.entries, "ZIP 条目过多")
+            FileChannel.open(fs.check(path), READ, NOFOLLOW_LINKS).use { channel ->
+                requireZip(central.size == before.size() && channel.size() == central.size &&
+                    zip.size() == central.count, "压缩包目录已变化，请重新选择")
+                channel.position(central.start)
+                DataInputStream(Channels.newInputStream(channel).buffered(64 * 1024)).use {
+                    body(zip, CurrentEntries(it, central))
+                }
+            }
         }
-        ensure(before.matches(fs.check(path).stat()), "ZIP 在读取期间发生变化")
+        requireZip(before.matches(fs.check(path).stat()), "压缩包在读取期间发生变化，请重新选择")
         return result
     }
 
-    fun list(archive: File, limit: Int, task: OpTask): List<ArchiveItem> = open(archive) { zip ->
+    fun list(archive: File, limit: Int, task: OpTask): List<ArchiveItem> = open(archive) { zip, current ->
         val items = mutableListOf<ArchiveItem>()
         val entries = zip.entries()
         val names = Names()
@@ -138,6 +240,7 @@ internal class ZipFiles(private val fs: SafeFiles, private val limits: ZipLimits
         while (entries.hasMoreElements()) {
             task.check()
             val entry = entries.nextElement()
+            current.confirm(entry)
             names.add(entry.name)
             requireZip(entry.size in 0L..(limits.bytes - total), "ZIP 声明的展开体积过大")
             requireZip(!entry.isDirectory || entry.size == 0L, "ZIP 目录数据无效")
@@ -176,7 +279,7 @@ internal class ZipFiles(private val fs: SafeFiles, private val limits: ZipLimits
         val initial = sources.map {
             val path = fs.source(it)
             fs.rejectRecursiveTarget(path, target)
-            path to path.stat()
+            path to fs.groupAttributes(path)
         }
         val names = Names()
         var bytes = 0L
@@ -188,6 +291,7 @@ internal class ZipFiles(private val fs: SafeFiles, private val limits: ZipLimits
                     bytes += current.size()
                 }
             }
+            if (attrs.isDirectory) fs.sourceTreeCheck?.invoke(path.toString(), stamp)
             Input(path, attrs, stamp)
         }
         return Plan(inputs, names.entries, bytes)
@@ -241,10 +345,20 @@ internal class ZipFiles(private val fs: SafeFiles, private val limits: ZipLimits
 
     fun unpack(archive: File, destination: File, name: String, task: OpTask): File {
         val target = fs.target(destination, name)
-        return fs.stage(target, task) { tree ->
+        val parent = fs.parentOf(target)
+        val input = fs.source(archive)
+        val original = input.stat()
+        ensure(original.isRegularFile, "请选择 ZIP 文件")
+        val stamp = directoryStamp(input, original, task)
+        return fs.stage(target, task, parent = parent, verifyInput = {
+            ensure(stamp.contentEquals(directoryStamp(input, original, task)),
+                "压缩包内容已更新，请重新解压")
+        }, beforePublish = {
+            ensure(original.matches(fs.check(input).stat()), "压缩包在解压期间发生变化，请重新选择")
+        }) { tree ->
             val staged = tree.root
             tree.directory(staged)
-            open(archive) { zip ->
+            open(archive) { zip, current ->
                 val free = destination.usableSpace
                 val allowed = if (free > 0) minOf(limits.bytes, maxOf(0, free - 8L * 1024 * 1024)) else limits.bytes
                 val packed = fs.check(archive.toPath()).stat().size()
@@ -255,6 +369,7 @@ internal class ZipFiles(private val fs: SafeFiles, private val limits: ZipLimits
                 while (entries.hasMoreElements()) {
                     task.check()
                     val entry = entries.nextElement()
+                    current.confirm(entry)
                     val parts = names.add(entry.name)
                     ensure(entry.size in 0L..(allowed - total), "解压超过容量上限或存储空间不足")
                     total += entry.size

@@ -51,6 +51,7 @@ internal class SearchPlanAttempt(
     var headCount = 0
     var recentCount = 0
     var fullRead = false
+    var sequentialLiteral: String? = null
     var observedRows: Long? = null
     var blocked = false
     var countNs = 0L
@@ -123,7 +124,17 @@ class SearchPlanDatabase {
             }
         }
         val production = attempt.variant == SearchPlanVariant.RANKED
-        if (production && SearchPlanSql.FULL_FTS in sql) {
+        // A sparse numeric literal can now use the complete metadata query
+        // without MATCH. Require the actual SQL, all filters and bindings.
+        // Never count a prefix, partial query or merely empty output as proof.
+        val sequential = sql == "SELECT $COLUMNS FROM files NOT INDEXED WHERE root IN (?) AND " +
+            "pending=0 AND hidden=0 AND instr(search_key,?)>0 ORDER BY event_time DESC,id DESC LIMIT ? OFFSET ?"
+        if (production && sequential) {
+            check(attempt.route == "full" && attempt.headCount == 0 && !attempt.probe)
+            check(args.size == 4 && args[0] == PLAN_ROOT && SearchQuery.parse(args[1]).numericGrams)
+            attempt.sequentialLiteral = args[1]
+        }
+        if (production && (SearchPlanSql.FULL_FTS in sql || sequential)) {
             check(!attempt.fullRead &&
                 (!attempt.enabled || !attempt.probe || attempt.blocked || attempt.route == "retry"))
             attempt.fullRead = true

@@ -45,7 +45,7 @@ class FileNameLayoutTest {
     }
 
     private fun verifyPixels(dark: Boolean) {
-        val pixels = title().captureToImage().toPixelMap()
+        val pixels = compose.pixelsOf(title()).toPixelMap()
         var suffix = 0
         var glyphs = 0
         for (y in 0 until pixels.height) for (x in 0 until pixels.width) {

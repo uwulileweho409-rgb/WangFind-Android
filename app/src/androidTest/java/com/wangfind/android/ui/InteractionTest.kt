@@ -12,12 +12,14 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.wangfind.android.model.Action
+import com.wangfind.android.model.DirectoryTarget
 import com.wangfind.android.model.Entry
 import com.wangfind.android.model.ListDensity
 import com.wangfind.android.model.MatchHints
 import com.wangfind.android.model.ThemeMode
 import com.wangfind.android.model.Op
 import com.wangfind.android.model.Page
+import com.wangfind.android.model.Progress
 import com.wangfind.android.model.UiState
 import org.junit.Assert.*
 import org.junit.Rule
@@ -108,6 +110,40 @@ class InteractionTest {
         compose.onNodeWithText("拼音首字母", substring = true).assertExists()
         compose.onNodeWithText(pdf.name).performClick()
         compose.runOnIdle { assertEquals(Action.Do(Op.OPEN, listOf(pdf)), requests.last()) }
+    }
+
+    @Test fun sameSizeFooterReloadsOncePerAcceptedListing() {
+        var scene by mutableStateOf(
+            files.copy(page = Page.SEARCH, query = "毕业", items = listOf(pdf), more = true, listingGeneration = 1L),
+        )
+        compose.setContent {
+            RenderViewport(Viewport(393, 786)) { WangFindApp(scene) { requests += it } }
+        }
+        val footer = compose.onNodeWithText("加载更多")
+        footer.assertIsDisplayed().assertHasClickAction()
+        compose.runOnIdle {
+            assertEquals(listOf(Action.More), requests)
+            // The old offset was refused. A fast refresh can replace the first
+            // page between frames, so Compose never removes the visible footer.
+            scene = scene.copy(items = listOf(pdf.copy()), listingGeneration = 2L)
+        }
+        footer.assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(listOf(Action.More, Action.More), requests)
+            scene = scene.copy(sourceLabels = listOf("下载"))
+        }
+        footer.assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(listOf(Action.More, Action.More), requests)
+            scene = scene.copy(loading = true)
+        }
+        footer.assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(listOf(Action.More, Action.More), requests)
+            scene = scene.copy(loading = false, more = false, listingGeneration = 3L)
+        }
+        footer.assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf(Action.More, Action.More), requests) }
     }
 
     @Test fun doubleFontPinyinResultRetainsSourceSizeAndTimeBesideFullSizeActions() {
@@ -236,9 +272,31 @@ class InteractionTest {
         val retry = compose.onNodeWithText("重试").assertIsDisplayed()
         assertTrue("Retry overlaps explanation", retry.fetchSemanticsNode().touchBoundsInRoot.top >= text.bottom - 1)
         retry.performClick()
-        compose.runOnIdle { scene = scene.copy(retry = true) }
+        compose.runOnIdle { scene = scene.copy(retryTicketId = 41L) }
         compose.onNodeWithText("重试").performClick()
-        compose.runOnIdle { assertEquals(listOf(Action.Refresh, Action.Retry), requests) }
+        compose.runOnIdle { assertEquals(listOf(Action.Refresh, Action.Retry(41L)), requests) }
+    }
+
+    @Test fun progressAndRetryCarryDistinctTicketIdsWhenLabelsDoNotChange() {
+        var scene by mutableStateOf(files.copy(job = Progress("移动", ticketId = 42L), retryTicketId = 41L))
+        compose.setContent { WangFindApp(scene) { requests += it } }
+        fun tapActions() {
+            compose.onNodeWithText("取消").performClick()
+            compose.onNodeWithText("重试上次操作").performClick()
+        }
+        tapActions()
+        val firstCancel = compose.onNodeWithText("取消").fetchSemanticsNode().id
+        val firstRetry = compose.onNodeWithText("重试上次操作").fetchSemanticsNode().id
+        compose.runOnIdle {
+            scene = scene.copy(job = Progress("移动", ticketId = 44L), retryTicketId = 43L)
+        }
+        assertNotEquals(firstCancel, compose.onNodeWithText("取消").fetchSemanticsNode().id)
+        assertNotEquals(firstRetry, compose.onNodeWithText("重试上次操作").fetchSemanticsNode().id)
+        tapActions()
+        compose.runOnIdle {
+            assertEquals(listOf(Action.CancelJob(42L), Action.Retry(41L),
+                Action.CancelJob(44L), Action.Retry(43L)), requests)
+        }
     }
 
     @Test fun storageDistinguishesDiskAndIndexedTotalsAndOpensTheChosenGroupOrFolder() {
@@ -527,12 +585,14 @@ class InteractionTest {
     }
 
     @Test fun movingToDestinationRequiresConsentAndSupportsCancel() {
-        launch(files.copy(clipboard = 2, cut = true))
+        val pending = files.copy(clipboard = 2, cut = true, clipboardRevision = 35L,
+            directoryTarget = DirectoryTarget(files.path, "/synthetic", "test", "2:5"))
+        launch(pending)
         compose.onNodeWithText("粘贴到这里").performClick()
         compose.onNodeWithText("取消").performClick()
-        compose.runOnIdle { assertFalse(Action.Paste in requests) }
+        compose.runOnIdle { assertTrue(requests.none { it is Action.Paste }) }
         compose.onNodeWithText("粘贴到这里").performClick()
         compose.onNodeWithText("移动").performClick()
-        compose.runOnIdle { assertEquals(listOf(Action.Paste), requests) }
+        compose.runOnIdle { assertEquals(listOf(Action.Paste(pending)), requests) }
     }
 }

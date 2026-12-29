@@ -206,7 +206,7 @@ class PendingOperationQueueTest : QueueGrantFixture() {
         assertNull(stopped.location)
         assertTrue(stopped.recover.isEmpty())
         assertFalse(queue.resolve(previous, "late-result.txt"))
-        queue.retryLast()
+        queue.retryLast(queue.rows.value.single().id)
         barrier()
         assertEquals(setOf(done.name, existing.name), card.list()!!.toSet())
         assertEquals("existing", existing.readText())

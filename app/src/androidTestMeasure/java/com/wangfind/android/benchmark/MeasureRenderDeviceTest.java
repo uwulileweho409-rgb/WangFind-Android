@@ -126,6 +126,13 @@ public final class MeasureRenderDeviceTest {
             assertEquals(2, memory.size());
             samples.forEach((key, values) -> summary(n, repeats, key, values, false));
             memory.forEach((key, values) -> summary(n, repeats, key, values, true));
+            String[] numeric = bridge.numericSearch(repeats);
+            assertEquals(2, numeric.length);
+            for (String line : numeric) {
+                Bundle status = new Bundle();
+                status.putString("stream", "WF_NUMERIC " + line + "\n");
+                instrumentation.sendStatus(2, status);
+            }
         }
     }
 

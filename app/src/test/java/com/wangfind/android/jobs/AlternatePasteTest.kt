@@ -1,6 +1,8 @@
 package com.wangfind.android.jobs
 
 import com.wangfind.android.Overlay
+import com.wangfind.android.model.Action
+import com.wangfind.android.model.DirectoryTarget
 import com.wangfind.android.model.Entry
 import com.wangfind.android.model.Page
 import com.wangfind.android.model.Progress
@@ -12,10 +14,13 @@ import org.junit.Test
 class AlternatePasteTest {
     private val entries = listOf(Entry("/v/first", "first"))
     private val state = UiState(
-        granted = true, page = Page.FILES, roots = mapOf("/v" to "测试卷"), clipboard = 1, cut = true
+        granted = true, page = Page.FILES, roots = mapOf("/v" to "测试卷"),
+        clipboard = 1, cut = true, clipboardRevision = 12L
     )
-    private val pane = Overlay(dual = true, alternate = "/v/second")
-    private val proposal = AlternatePaste(pane.alternate, true, entries, 7)
+    private val target = DirectoryTarget("/v/second", "/v", "test", "2:3")
+    private val pane = Overlay(dual = true, alternate = target.path, directoryTarget = target)
+    private val request = Action.Paste(state, pane.alternate, pane.directoryTarget)
+    private val proposal = AlternatePaste(request, entries, 7)
 
     @Test fun confirmationIsTiedToExactFilesDestinationAndPermissionSession() {
         assertTrue(proposal.matches(state, pane, entries, 7))
@@ -24,7 +29,10 @@ class AlternatePasteTest {
         assertFalse(proposal.matches(state, pane, entries, 8))
         assertFalse(proposal.matches(state, pane.copy(alternate = "/v/third"), entries, 7))
         assertFalse(proposal.matches(state.copy(cut = false), pane, entries, 7))
-        assertTrue(AlternatePaste(pane.alternate, false, entries, 7)
+        assertFalse(proposal.matches(state.copy(clipboardRevision = 13L), pane, entries, 7))
+        assertFalse(proposal.matches(state, pane.copy(directoryTarget = target.copy(identity = "2:4")), entries, 7))
+        assertFalse(proposal.matches(state, pane.copy(directoryTarget = null), entries, 7))
+        assertTrue(AlternatePaste(request.copy(cut = false), entries, 7)
             .matches(state.copy(cut = false), pane, entries, 7))
     }
 

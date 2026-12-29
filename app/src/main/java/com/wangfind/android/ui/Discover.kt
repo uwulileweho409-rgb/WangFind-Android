@@ -296,6 +296,17 @@ internal fun FiltersRow(
     search: Boolean,
     sizeLabel: String?,
     chooseSize: () -> Unit,
+) = FiltersRow(filter, change, expand, search, sizeLabel, chooseSize, emptyList())
+
+@Composable
+internal fun FiltersRow(
+    filter: Filter,
+    change: (Filter) -> Unit,
+    expand: () -> Unit,
+    search: Boolean,
+    sizeLabel: String?,
+    chooseSize: () -> Unit,
+    sourceLabels: List<String>,
 ) {
     var quickExpanded by remember(search) { mutableStateOf(false) }
     val choices = buildList {
@@ -316,7 +327,9 @@ internal fun FiltersRow(
         BoxWithConstraints(Modifier.weight(1f)) {
             val cell = maxWidth / choices.size
             val glyph = with(LocalDensity.current) { MaterialTheme.typography.labelLarge.fontSize.toDp() }
-            val minimum = maxOf(SpacingTokens.touch, glyph * 2 + SpacingTokens.sm)
+            // Reserve a full line for the threshold and unit (“100 MB”) when a size filter is active.
+            val minimumGlyphs = if (search && sizeLabel != null) 4 else 2
+            val minimum = maxOf(SpacingTokens.touch, glyph * minimumGlyphs + SpacingTokens.sm)
             val perLine = if (cell < minimum) 2 else choices.size
             Column {
                 choices.chunked(perLine).forEach { line ->
@@ -335,7 +348,10 @@ internal fun FiltersRow(
         Modifier.fillMaxWidth().padding(horizontal = SpacingTokens.lg),
         horizontalArrangement = Arrangement.spacedBy(SpacingTokens.sm),
     ) {
-        val quick = if (search) kinds + "文件夹" else sources
+        val available = if (search) kinds + "文件夹" else sourceFilterLabels(sourceLabels, filter.source)
+        val quick = if (search) available else (available.take(20) +
+            listOf(filter.source).filter(String::isNotBlank)).distinct()
+        val icons = if (search) emptyMap() else sourceFilterIcons()
         quick.forEach { item ->
             val active = if (search) item == filter.kind else item == filter.source
             FilterChip(
@@ -344,8 +360,14 @@ internal fun FiltersRow(
                     val value = if (active) "" else item
                     change(if (search) filter.copy(kind = value) else filter.copy(source = value))
                 },
-                label = { Text(item) },
+                label = {
+                    val icon = icons[item]
+                    if (icon.isNullOrBlank()) Text(displayText(item)) else SourceChipLabel(item, icon)
+                },
             )
+        }
+        if (!search && available.size > quick.size) {
+            AssistChip(onClick = expand, label = { Text("更多来源") })
         }
     }
 }

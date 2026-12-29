@@ -13,7 +13,7 @@ class StorageSessionTest {
         history = listOf("bysj"), query = "bysj", hints = mapOf(path to MatchHints(reason = "拼音")),
         ignored = listOf("/storage/main/test"), selected = setOf(path), tabs = listOf(path),
         usage = Usage(42L, 5L, 1, folders = listOf(path to 42L)), focusedPath = path, clipboard = 1,
-        cut = true, retry = true, error = "private", loading = true, more = true,
+        cut = true, retryTicketId = 41L, error = "private", loading = true, more = true,
         scan = Progress("scanning", path), job = Progress("moving", path), theme = ThemeMode.AMOLED,
         density = ListDensity.COMPACT, recordSearch = false
     )

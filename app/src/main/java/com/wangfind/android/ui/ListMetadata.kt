@@ -5,10 +5,12 @@ import com.wangfind.android.model.MatchHints
 import com.wangfind.android.model.Page
 import com.wangfind.android.model.Sort
 
+internal data class ListMetadata(val value: String, val ranges: List<IntRange>, val sizeRange: IntRange?)
+
 /** Highlight evidence from the index, never coincidental letters in MB or in dates. */
 internal fun Entry.listMetadata(
     page: Page, sort: Sort, hints: MatchHints?, enlarged: Boolean
-): HighlightLabel {
+): ListMetadata {
     val text = StringBuilder()
     val showOrigin = !dir && (page == Page.HOME || page == Page.SEARCH)
     val clock = listTime(page, sort)
@@ -35,7 +37,12 @@ internal fun Entry.listMetadata(
             sourceMark = (text.length - source.length) until text.length
         }
     }
-    if (!dir) part(bytes(size))
+    var sizeRange: IntRange? = null
+    if (!dir) {
+        val formatted = bytes(size)
+        part(formatted)
+        if (enlarged && showOrigin && size >= 0) sizeRange = (text.length - formatted.length) until text.length
+    }
     // Directory rows show modification even when sorted by arrival.
     if (clock != null) {
         if (page == Page.FILES) {
@@ -43,5 +50,5 @@ internal fun Entry.listMetadata(
             text.append(clock)
         } else part(clock)
     }
-    return HighlightLabel(text.toString(), listOfNotNull(sourceMark))
+    return ListMetadata(text.toString(), listOfNotNull(sourceMark), sizeRange)
 }

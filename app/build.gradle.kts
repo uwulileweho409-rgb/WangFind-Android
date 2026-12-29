@@ -30,6 +30,9 @@ val offlineSdks = providers.environmentVariable("WF_ROBOLECTRIC_SDKS").orNull
 val captures = layout.buildDirectory.dir("reports/wf-host-screens")
 
 android {
+    if (providers.gradleProperty("wfOpsBench").orNull == "true") {
+        sourceSets.getByName("test").java.srcDir("src/opsBench/java")
+    }
     if (hostScreens) {
         sourceSets.getByName("test").java.srcDir("src/androidTest/java/com/wangfind/android/ui")
         sourceSets.getByName("test").java.srcDir("src/hostScreens/java")
@@ -44,8 +47,8 @@ android {
         applicationId = "com.wangfind.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.1.0-dev12"
+        versionCode = 14
+        versionName = "0.1.0-dev14"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
     }
@@ -86,7 +89,10 @@ android {
         sourceSets.getByName("androidTest").java.setSrcDirs(emptyList<File>())
     }
 
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

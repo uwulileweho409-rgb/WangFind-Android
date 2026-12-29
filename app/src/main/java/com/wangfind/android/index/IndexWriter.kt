@@ -4,6 +4,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteStatement
 import com.wangfind.android.model.Entry
 import com.wangfind.android.storage.FileFacts
+import com.wangfind.android.storage.SourceRule
+import com.wangfind.android.storage.SourceRules
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Paths
@@ -33,6 +35,38 @@ internal class IndexWriter(
 
     private fun deleteFiles(where: String, vararg args: String) {
         rowDelta -= db.delete("files", where, args)
+    }
+
+    /** Small transactions bound resident rows and preserve every non-source column. */
+    fun reclassifySourcePage(
+        root: String, after: Long, rules: List<SourceRule>, appLabels: Map<String, String>,
+        stillGranted: () -> Boolean
+    ): Pair<Long, Long> {
+        require(root in access.roots)
+        if (!stillGranted()) throw SecurityException()
+        val rows = db.rawQuery(
+            "SELECT $COLUMNS FROM files WHERE root=? AND id>? ORDER BY id LIMIT 256",
+            arrayOf(root, after.toString())
+        ).use { c -> buildList { while (c.moveToNext()) add(c.entry()) } }
+        if (rows.isEmpty()) return after to 0L
+        var count = 0L
+        db.compileStatement("UPDATE files SET source=?,evidence=?,confidence=? WHERE id=? AND root=?").use { update ->
+            for (row in rows) {
+                job.ensureActive()
+                val next = FileFacts.reclassify(row, rules, appLabels, registryReady = true)
+                if (next.source == row.source && next.evidence == row.evidence &&
+                    next.confidence == row.confidence) continue
+                update.bindString(1, next.source)
+                update.bindString(2, next.evidence)
+                update.bindLong(3, next.confidence.toLong())
+                update.bindLong(4, row.id)
+                update.bindString(5, root)
+                check(update.executeUpdateDelete() == 1)
+                count++
+            }
+        }
+        if (!stillGranted()) throw SecurityException()
+        return rows.last().id to count
     }
 
     fun start(root: String, full: Boolean): Long {
@@ -127,7 +161,12 @@ internal class IndexWriter(
         db.execSQL("DELETE FROM scans WHERE id=?", arrayOf(batch))
     }
 
-    fun save(batch: Long, entries: List<Entry>, evidence: Map<String, LifecycleEvidence> = emptyMap()) {
+    fun save(
+        batch: Long, entries: List<Entry>, evidence: Map<String, LifecycleEvidence> = emptyMap(),
+        registryReady: Boolean = SourceRules.registryReadable(),
+        sourceRules: List<SourceRule> = SourceRules.snapshot(),
+        appLabels: Map<String, String> = FileFacts.visibleAppLabelsSnapshot()
+    ) {
         val s = current(batch)
         require(entries.size <= 256)
         val paths = entries.mapTo(LinkedHashSet()) { row ->
@@ -193,7 +232,8 @@ internal class IndexWriter(
                 val resolved = if (state == 0) input else input.copy(
                     pending = true, hidden = input.hidden || PendingState.trashed(state)
                 )
-                val entry = mergeEntry(resolved, previous, s, now, PendingState.preserveBaseline(before))
+                val entry = mergeEntry(resolved, previous, s, now, PendingState.preserveBaseline(before),
+                    registryReady, sourceRules, appLabels)
                 val alreadyLive = previous != null && previous.path.isNotEmpty()
                 if (alreadyLive && before == state && previous?.copy(confirmed = entry.confirmed) == entry) {
                     touch.bindLong(1, entry.confirmed)
@@ -323,13 +363,23 @@ internal class IndexWriter(
         }
     }
 
-    fun moved(oldPath: String, newPath: String, newRoot: String) {
-        if (oldPath == newPath) return
+    fun moved(oldPath: String, newPath: String, newRoot: String, selected: Entry? = null): Boolean {
+        if (oldPath == newPath) return true
         require(newRoot in access.roots && newPath.startsWith(newRoot + "/"))
         require(isCleanPath(oldPath) && isCleanPath(newPath))
         require(!newPath.startsWith(oldPath + "/") && !oldPath.startsWith(newPath + "/"))
         val codes = HashMap<Long, Int>()
-        val old = db.lookupPaths(listOf(oldPath), access, pendingCodes = codes)[oldPath] ?: return
+        val old = db.lookupPaths(listOf(oldPath), access, pendingCodes = codes)[oldPath]
+            ?: return selected == null || selected.id == 0L
+        // Called after a physical move. Never transplant metadata from a prior
+        // occupant. A mismatch only requests a parent repair, never a replay.
+        // A native entry may omit its index root or have no DB id. When both
+        // rows lack an inode, the queue has already checked the source's NIO
+        // key across the move. Do not transfer a different stored id or tree.
+        if (selected != null && (old.identity != selected.identity ||
+                old.dir != selected.dir || selected.root.isNotEmpty() && old.root != selected.root ||
+                old.identity.isEmpty() && (old.dir || selected.id > 0 && old.id != selected.id) ||
+                !old.dir && (old.size != selected.size || old.modified != selected.modified))) return false
         dropSubtree(newRoot, newPath)
         if (old.dir) moveDescendants(old, newPath, newRoot)
         val name = newPath.substringAfterLast('/')
@@ -359,6 +409,7 @@ internal class IndexWriter(
             val state = PendingState.resolve(moved, old, codes[old.id] ?: 0, null)
             writeRow(moved, batch, true, old.name != name, update, terms, state)
         }
+        return true
     }
 
     private fun moveDescendants(old: Entry, newPath: String, newRoot: String) {
@@ -427,6 +478,57 @@ internal class IndexWriter(
         dropSubtree(root, path)
     }
 
+    /** A direct listing can index children before a row exists for their parent.
+     * Keep the exact path (it may now be a regular file) and all prefix siblings. */
+    fun removeDescendants(path: String, root: String, stillReplacedOrMissing: () -> Boolean): Boolean {
+        if (!isCleanPath(path) || path in access.roots || !path.startsWith("$root/") ||
+            access.roots.filter { path.startsWith("$it/") }.maxByOrNull { it.length } != root) return false
+        if (!confirmed(stillReplacedOrMissing)) return false
+        deleteFiles("root=? AND path>=? AND path<?", root, "$path/", "${path}0")
+        return true
+    }
+
+    /** Delete one old row only. Never infer descendant identity from its parent. */
+    fun removedIfUnchanged(entry: Entry, stillAbsent: () -> Boolean): Boolean {
+        // Keep a directory marker so the parent reconciliation can discover and
+        // remove its missing subtree. Deleting it early would orphan descendants.
+        if (entry.dir || !isCleanPath(entry.path) || entry.identity.isBlank()) return false
+        val root = access.roots.filter { entry.path.startsWith(it + "/") }
+            .maxByOrNull { it.length } ?: return false
+        if (root != entry.root) return false
+        val where = StringBuilder("root=? AND path=? AND identity=? AND dir=? AND size=? AND modified=?")
+        val args = mutableListOf(root, entry.path, entry.identity, entry.dir.number().toString(),
+            entry.size.toString(), entry.modified.toString())
+        // The same identity may have survived a move and returned to a path. An
+        // indexed source also carries a stable row ID; a live native row may not.
+        if (entry.id > 0) {
+            where.append(" AND id=?")
+            args.add(entry.id.toString())
+        }
+        // A filesystem can reuse the original inode with restored metadata, and
+        // a scanner can preserve the row ID. Identity predicates alone cannot
+        // establish that a new physical object is not now at the same path.
+        // Run the supplied authorized no-follow absence proof *inside* the
+        // serialized write transaction. Failure is not proof of absence.
+        if (!confirmed(stillAbsent)) return false
+        val previous = rowDelta
+        deleteFiles(where.toString(), *args.toTypedArray())
+        return rowDelta < previous
+    }
+
+    private fun confirmed(observe: () -> Boolean): Boolean {
+        job.ensureActive()
+        val proven = try {
+            observe()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        job.ensureActive()
+        return proven
+    }
+
     fun resetVolume(root: String) {
         require(root in access.roots)
         db.execSQL("DELETE FROM scans WHERE root=?", arrayOf(root))
@@ -456,15 +558,28 @@ internal class IndexWriter(
 
 internal fun compatibleIdentity(old: Entry, input: Entry): Boolean =
     old.identity.isNotBlank() && old.identity == input.identity && old.dir == input.dir &&
-        (old.pending || (old.size == input.size && old.modified == input.modified))
+        // Pending is a visibility restriction, not evidence of a move. Another
+        // file may reuse an inode even before the old parent has been listed.
+        old.size == input.size && old.modified == input.modified
 
 internal fun mergeEntry(
-    input: Entry, old: Entry?, scan: Scan, now: Long, preserveBaseline: Boolean = false
+    input: Entry, old: Entry?, scan: Scan, now: Long, preserveBaseline: Boolean = false,
+    registryReady: Boolean = SourceRules.registryReadable(),
+    sourceRules: List<SourceRule> = SourceRules.snapshot(),
+    appLabels: Map<String, String> = FileFacts.visibleAppLabelsSnapshot()
 ): Entry {
     val completed = old?.pending == true && !input.pending && !preserveBaseline
     // An established identity wins over the first scan of a re-included scope.
     val baseline = !completed && (old?.baseline ?: (!scan.ready || input.baseline))
-    val keepSource = old != null && old.path == input.path && old.confidence > input.confidence
+    // A removed or edited directory rule must not keep its obsolete label merely
+    // because the old inference had higher confidence. Strong legacy owner evidence
+    // whose package is unavailable survives via FileFacts.reclassify.
+    val samePath = old?.takeIf { it.path == input.path && it.dir == input.dir &&
+        (it.identity.isBlank() || input.identity.isBlank() || it.identity == input.identity) }
+    val previousSource = if (!registryReady) samePath else samePath
+        ?.takeIf { it.confidence >= 90 && it.confidence > input.confidence }
+        ?.let { FileFacts.reclassify(it, sourceRules, appLabels, registryReady = true) }
+    val keepSource = previousSource != null && (!registryReady || previousSource.confidence > input.confidence)
     return input.copy(
         id = old?.id ?: 0L,
         root = scan.root,
@@ -476,8 +591,8 @@ internal fun mergeEntry(
         baseline = baseline,
         baselineTime = if (baseline) old?.baselineTime ?: old?.eventTime ?: input.modified else null,
         identity = input.identity.ifBlank { old?.identity.orEmpty() },
-        source = if (keepSource) checkNotNull(old).source else input.source,
-        evidence = if (keepSource) checkNotNull(old).evidence else input.evidence,
-        confidence = if (keepSource) checkNotNull(old).confidence else input.confidence
+        source = if (keepSource) checkNotNull(previousSource).source else input.source,
+        evidence = if (keepSource) checkNotNull(previousSource).evidence else input.evidence,
+        confidence = if (keepSource) checkNotNull(previousSource).confidence else input.confidence
     )
 }

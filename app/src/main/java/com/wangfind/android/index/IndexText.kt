@@ -211,12 +211,28 @@ internal object Grams {
         }
     }
 
-    fun query(key: String, fuzzy: Boolean): List<String> {
+    data class QueryPlan(val terms: List<String>, val numericSelection: Boolean)
+
+    fun query(key: String, fuzzy: Boolean): List<String> = plan(key, fuzzy).terms
+
+    fun plan(key: String, fuzzy: Boolean): QueryPlan {
         val singles = linkedSetOf<Long>()
         val pairs = linkedSetOf<Long>()
         walk(key) { if (it > 0x10ffffL) pairs.add(it) else singles.add(it) }
         val candidates = if (fuzzy || pairs.isEmpty()) singles else pairs
+        // Long filenames often share a broad prefix but end in a numeric serial,
+        // date or version. Taking only the first eight may intersect huge posting
+        // lists before the exact SQL predicate can reject that common prefix.
+        // Keep up to four digit-pairs from later in a non-fuzzy literal. Every
+        // selected gram is still necessary for the exact substring; this is only
+        // an FTS candidate-selection change. Fuzzy and nonnumeric queries retain
+        // the previous token policy, with no schema change.
+        val serial = if (!fuzzy && pairs.size > 8) pairs.filter {
+            (it ushr 21).toInt() in '0'.code..'9'.code && (it and 0x1fffffL).toInt() in '0'.code..'9'.code
+        }.takeLast(4).toSet() else emptySet()
+        val selected = if (serial.isEmpty()) candidates.take(8)
+            else pairs.filterNot { it in serial }.take(8 - serial.size) + serial
         // Keep FTS expression depth bounded even for pasted long names.
-        return candidates.take(8).map { buildString { append('"'); token(it); append('"') } }
+        return QueryPlan(selected.map { buildString { append('"'); token(it); append('"') } }, serial.isNotEmpty())
     }
 }

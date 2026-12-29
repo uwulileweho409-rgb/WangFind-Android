@@ -24,14 +24,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import com.wangfind.android.archive.ArchiveActivity
 import com.wangfind.android.jobs.Workspace
-import java.io.File
-import java.util.Locale
 import com.wangfind.android.model.Action
 import com.wangfind.android.model.ThemeMode
 import com.wangfind.android.model.UiState
-import com.wangfind.android.preview.PreviewActivity
+import com.wangfind.android.preview.PreviewTarget
 import com.wangfind.android.storage.Volumes
 import kotlinx.coroutines.launch
 
@@ -110,15 +107,28 @@ class MainActivity : ComponentActivity() {
         val packageUri = Uri.fromParts("package", packageName, null)
         when {
             Build.VERSION.SDK_INT >= 30 -> {
-                try {
-                    startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, packageUri))
-                } catch (_: ActivityNotFoundException) {
-                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                // The dedicated page may be absent or denied by the settings app.
+                // This only opens system UI. onResume still checks the actual grant.
+                if (!openAccessSettings(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, packageUri)) &&
+                    !openAccessSettings(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))) {
+                    Toast.makeText(
+                        this, "无法打开授权页。请在系统设置中搜索“所有文件访问权限”，然后选择望寻。",
+                        Toast.LENGTH_LONG,
+                    ).show()
                 }
             }
             Volumes.granted(this) -> startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri))
             else -> legacy.launch(Volumes.legacyPermissions)
         }
+    }
+
+    private fun openAccessSettings(intent: Intent): Boolean = try {
+        startActivity(intent)
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        false
     }
 
     private fun deliver(event: Event) {
@@ -138,10 +148,9 @@ class MainActivity : ComponentActivity() {
                     ?.setPrimaryClip(ClipData.newPlainText("文件路径", event.value))
                 if (Build.VERSION.SDK_INT < 33) toast("路径已复制")
             }
-            is Event.Preview -> if (Volumes.granted(this)) {
-                val archive = File(event.path).extension.lowercase(Locale.ROOT) in setOf("zip", "apk", "jar")
-                val reader = if (archive) ArchiveActivity::class.java else PreviewActivity::class.java
-                startActivity(Intent(this, reader).putExtra("path", event.path))
+            is Event.Preview -> {
+                val request = PreviewTarget.intent(this, event)
+                if (request != null) startActivity(request) else toast("无法确认文件身份，请重新选择")
             }
             is Event.Transfer -> deliverFiles(event)
         }

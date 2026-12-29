@@ -59,6 +59,31 @@ class IndexTextTest {
         }
     }
 
+    @Test fun longNumericLiteralsKeepSelectiveSuffixWithoutDroppingNecessaryGrams() {
+        val name = "researchreportfinalarchive-014288.pdf"
+        val needle = name.removeSuffix(".pdf")
+        val selected = Grams.query(needle, false).map { it.removeSurrounding("\"") }
+        assertEquals(8, selected.size)
+        assertTrue(selected.containsAll(listOf("14", "42", "28", "88")))
+        assertTrue(Grams.index(name).split(' ').containsAll(selected))
+        // A repeated digit serial may have only one distinct digit-pair.
+        assertTrue(Grams.query("researchreportfinalarchive-999999", false).contains("\"99\""))
+        val han = fold("复合金属氧化物电极实验记录（终稿）００１２３４")
+        val hanPlan = Grams.plan(han, false)
+        assertTrue(hanPlan.numericSelection)
+        assertTrue(hanPlan.terms.containsAll(listOf("\"01\"", "\"12\"", "\"23\"", "\"34\"")))
+        assertTrue(Grams.index(han).split(' ').containsAll(hanPlan.terms.map { it.removeSurrounding("\"") }))
+        val separated = Grams.query("researchreportfinalarchive-00_12.34", false)
+        assertTrue(separated.containsAll(listOf("\"00\"", "\"12\"", "\"34\"")))
+        assertFalse(separated.contains("\"01\""))
+        assertFalse(separated.contains("\"23\""))
+        assertFalse(Grams.plan(needle, true).numericSelection)
+        assertEquals(listOf("\"ch\"", "\"ho\"", "\"on\"", "\"ng\"", "\"gq\"", "\"qi\"", "\"in\"", "\"gy\""),
+            Grams.query("chongqingyinhang", false))
+        assertEquals(listOf("\"r\"", "\"e\"", "\"s\"", "\"a\"", "\"c\"", "\"h\"", "\"p\"", "\"o\""),
+            Grams.query(needle, true))
+    }
+
     @Test fun middleOfAsciiWordAndNonBmpBoundaries() {
         val index = Grams.index("document2026").split(' ')
         assertTrue(index.containsAll(listOf("cu", "um", "me", "en", "nt", "t2")))

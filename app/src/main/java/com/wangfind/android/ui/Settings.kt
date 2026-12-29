@@ -218,6 +218,9 @@ internal fun LazyGridScope.settings(state: UiState, send: (Action) -> Unit, show
         Option(
             Icons.Default.FilterAlt, "忽略规则", "已设置 ${state.ignored.size} 条自定义规则",
         ) { show(Panel.Rules) }
+        if (!state.picking) Option(
+            Icons.Default.Apps, "应用来源管理", "自定义名称、包名、目录和图标，重新归类文件",
+        ) { show(Panel.Sources) }
         val scan = state.scan
         if (scan != null) {
             Option(Icons.Default.StopCircle, "取消扫描", displayText(scan.title)) { send(Action.CancelScan) }

@@ -9,6 +9,7 @@ import com.wangfind.android.index.FileIndex
 import com.wangfind.android.index.IndexDatabase
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -47,6 +48,7 @@ class ScannerNativeTest {
     private var failOn: String? = null
     private val media = mutableMapOf<String, Pair<Int?, Int?>>()
     private val touched = mutableSetOf<String>()
+    private val syntheticFacts = mutableMapOf<String, Facts>()
 
     @Before fun prepare() = runBlocking {
         val directory = Files.createTempDirectory(context.cacheDir.toPath(), "scan-").toRealPath().toFile()
@@ -82,7 +84,9 @@ class ScannerNativeTest {
             if (file.name == pause) clock += 1800L
             touched.add(file.path)
             val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
-            Facts(attrs.isDirectory, attrs.size(), attrs.lastModifiedTime().toMillis(), attrs.fileKey().toString())
+            syntheticFacts[file.path] ?: Facts(
+                attrs.isDirectory, attrs.size(), attrs.lastModifiedTime().toMillis(), attrs.fileKey().toString()
+            )
         }, elapsed = { clock }, stillGranted = { true })
     }
 
@@ -103,6 +107,208 @@ class ScannerNativeTest {
 
     private suspend fun scan(request: Request) = scanner.scan(listOf(volume), request, {}, {})
     private suspend fun scan(scope: Scope) = scan(Request(scope))
+
+    // A first visit can index children before the parent has ever been listed.
+    private suspend fun directlyListedChild(): File {
+        scan(Scope.VERIFY)
+        val child = fixture("recent/child.txt")
+        scan(Request(directories = setOf(child.parentFile!!), shallow = true))
+        assertNull(index.get(child.parent!!))
+        assertNotNull(index.get(child.path))
+        return child
+    }
+
+    private fun repair(tree: File) = Request(
+        directories = setOf(volume.dir, tree), publishedTrees = setOf(tree), shallow = true
+    )
+
+    @Test fun missingTreeWithoutAnIndexedParentRowRetiresOnlyAfterACompleteParentListing() = runBlocking<Unit> {
+        val child = directlyListedChild()
+        val tree = child.parentFile!!
+        // Allocate the sibling while the old inode is still live. An immediate
+        // inode reuse could otherwise turn the setup itself into a move hint.
+        val sibling = fixture("recent-other/other.txt")
+        scan(Request(directories = setOf(sibling.parentFile!!), shallow = true))
+        check(child.delete() && tree.delete())
+        assertNotNull(index.get(child.path))
+        denied = sibling.parentFile!!.name
+        assertTrue(scan(repair(tree)).skipped > 0)
+        assertNotNull("denied metadata cannot authorize a removal", index.get(child.path))
+        assertTrue(book.page(root, "").any { it.path == tree.path })
+        denied = null
+        scan(repair(tree))
+        assertNull("the child no longer exists and has no directory row to carry a stale mark", index.get(child.path))
+        assertNotNull("a prefix sibling must survive", index.get(sibling.path))
+        assertFalse(book.page(root, "").any { it.path == tree.path })
+        scan(Scope.REFRESH)
+        assertNull(index.get(child.path))
+    }
+
+    private val oldStat = Facts(false, 7L, 1_577_836_800_000L, "device:41")
+
+    private suspend fun pendingChild(): File {
+        syntheticFacts[File(root, "recent/child.txt").path] = oldStat
+        val child = directlyListedChild()
+        val row = checkNotNull(index.get(child.path))
+        assertTrue(row.pending)
+        assertEquals(oldStat.identity, row.identity)
+        assertEquals(oldStat.bytes, child.length())
+        return child
+    }
+
+    private suspend fun listSyntheticSibling(facts: Facts): File {
+        val sibling = fixture("recent-other/other.txt")
+        assertEquals(facts.bytes, sibling.length())
+        syntheticFacts[sibling.path] = facts
+        scan(Request(directories = setOf(sibling.parentFile!!), shallow = true))
+        assertEquals(facts.identity, checkNotNull(index.get(sibling.path)).identity)
+        return sibling
+    }
+
+    private suspend fun checkSiblingCreatedAfterRemoval(facts: Facts) {
+        val child = pendingChild()
+        val tree = child.parentFile!!
+        val oldId = checkNotNull(index.get(child.path)).id
+        check(child.delete() && tree.delete())
+        val sibling = listSyntheticSibling(facts)
+        val afterSibling = index.get(child.path)
+        denied = sibling.parentFile!!.name
+        assertTrue(scan(repair(tree)).skipped > 0)
+        assertNotNull("the sibling listing alone cannot identify an unrelated pending file", afterSibling)
+        assertTrue(oldId != checkNotNull(index.get(sibling.path)).id)
+        assertNotNull("denied metadata cannot authorize a removal", index.get(child.path))
+        assertTrue(book.page(root, "").any { it.path == tree.path })
+        denied = null
+        scan(repair(tree))
+        assertNull("the old folder has now been confirmed missing", index.get(child.path))
+        assertNotNull("a prefix sibling must survive", index.get(sibling.path))
+        assertFalse(book.page(root, "").any { it.path == tree.path })
+        scan(Scope.REFRESH)
+        assertNull(index.get(child.path))
+    }
+
+    @Test fun differentInodeAfterRemovalDoesNotConsumeAnOrphanBeforeParentConfirmation() = runBlocking<Unit> {
+        checkSiblingCreatedAfterRemoval(oldStat.copy(identity = "device:42"))
+    }
+
+    @Test fun reusedInodeWithDifferentMtimeCannotConsumeAnUnrelatedPendingChild() = runBlocking<Unit> {
+        checkSiblingCreatedAfterRemoval(oldStat.copy(modified = oldStat.modified + 60_000L))
+    }
+
+    @Test fun matchingFingerprintOfARealMoveCarriesTheRowWithoutPublishingItEarly() = runBlocking<Unit> {
+        val child = pendingChild()
+        val oldId = checkNotNull(index.get(child.path)).id
+        val moved = File(root, "recent-other/other.txt")
+        check(moved.parentFile!!.mkdir())
+        Files.move(child.toPath(), moved.toPath())
+        syntheticFacts[moved.path] = oldStat
+        scan(Request(directories = setOf(moved.parentFile!!), shallow = true))
+        val current = checkNotNull(index.get(moved.path))
+        assertEquals(oldId, current.id)
+        assertTrue(current.pending)
+        assertNull(index.get(child.path))
+    }
+
+    @Test fun matchingInodeAtALivePathDoesNotProveAMove() = runBlocking<Unit> {
+        val child = pendingChild()
+        val oldId = checkNotNull(index.get(child.path)).id
+        val sibling = listSyntheticSibling(oldStat)
+        assertEquals(oldId, checkNotNull(index.get(child.path)).id)
+        assertTrue(oldId != checkNotNull(index.get(sibling.path)).id)
+    }
+
+    @Test fun matchingInodeWhenTheOldPathCannotBeResolvedDoesNotProveAMove() = runBlocking<Unit> {
+        val child = pendingChild()
+        val oldId = checkNotNull(index.get(child.path)).id
+        val parent = child.parentFile!!
+        check(parent.renameTo(File(root, "parked")))
+        // An ancestor loop produces ELOOP even when the test process can read
+        // every directory. Absence and existence are both unproven.
+        Files.createSymbolicLink(parent.toPath(), parent.toPath())
+        try {
+            assertFalse(Files.exists(child.toPath(), LinkOption.NOFOLLOW_LINKS))
+            assertFalse(Files.notExists(child.toPath(), LinkOption.NOFOLLOW_LINKS))
+            val sibling = listSyntheticSibling(oldStat)
+            assertEquals(oldId, checkNotNull(index.get(child.path)).id)
+            assertTrue(oldId != checkNotNull(index.get(sibling.path)).id)
+        } finally {
+            Files.delete(parent.toPath())
+        }
+    }
+
+    @Test fun regularFileReplacingAnUnindexedDirectorySurvivesDescendantCleanup() = runBlocking<Unit> {
+        val child = directlyListedChild()
+        val tree = child.parentFile!!
+        check(child.delete() && tree.delete())
+        tree.writeText("new occupant")
+        scan(repair(tree))
+        val replacement = checkNotNull(index.get(tree.path))
+        assertFalse(replacement.dir)
+        assertEquals(tree.length(), replacement.size)
+        assertNull("children of the old folder must not remain searchable", index.get(child.path))
+        assertEquals("new occupant", tree.readText())
+    }
+
+    @Test fun grantLossAfterParentCommitCannotAuthorizeDescendantCleanup() = runBlocking<Unit> {
+        val child = directlyListedChild()
+        val tree = child.parentFile!!
+        check(child.delete() && tree.delete())
+        // The parent only becomes current when the index and book have both
+        // committed this pass. Revoke before the separate orphan cleanup.
+        check(volume.dir.setLastModified(1_577_836_800_000L))
+        val stamp = volume.dir.lastModified()
+        assertFalse(book.current(root, volume.dir, stamp))
+        val catalog = MediaCatalog { _, columns, _, _ -> MatrixCursor(columns) }
+        val guarded = Scanner(index, book, catalog, options) { !book.current(root, volume.dir, stamp) }
+        val failure = runCatching { guarded.scan(listOf(volume), repair(tree), {}, {}) }.exceptionOrNull()
+        assertTrue(failure is SecurityException)
+        assertNotNull(index.get(child.path))
+        assertTrue(book.page(root, "").any { it.path == tree.path })
+        scan(repair(tree))
+        assertNull(index.get(child.path))
+    }
+
+    @Test fun replacingTheIndexedTreeRootMustNotPruneFreshlyPublishedChildren() = runBlocking<Unit> {
+        val old = fixture("shared/old.txt")
+        val tree = old.parentFile!!
+        scan(Scope.VERIFY)
+        val identity = checkNotNull(index.get(tree.path)).identity
+        // Keep the old inode alive, so reuse cannot mask a same-path replacement.
+        check(tree.renameTo(File(root, "parked")))
+        val fresh = fixture("shared/new.txt")
+        scan(repair(tree))
+        assertTrue(identity != checkNotNull(index.get(tree.path)).identity)
+        assertNull(index.get(old.path))
+        assertNotNull("parent replacement must precede the listing of its new contents", index.get(fresh.path))
+    }
+
+    @Test fun mergedDeepListingCannotRunAheadOfItsReplacingAncestor() = runBlocking<Unit> {
+        val old = fixture("published/deep/replaced/leaf/old.txt")
+        val tree = File(root, "published")
+        val leaf = old.parentFile!!
+        scan(Scope.VERIFY)
+        check(leaf.parentFile!!.renameTo(File(root, "parked")))
+        val fresh = fixture("published/deep/replaced/leaf/new.txt")
+        // A simultaneous browser refresh can request the deepest child without
+        // explicitly listing its intermediate ancestors.
+        scan(Request(directories = setOf(volume.dir, tree, leaf), publishedTrees = setOf(tree), shallow = true))
+        assertNull(index.get(old.path))
+        assertNotNull("an intermediate replacement must not undo the merged child listing", index.get(fresh.path))
+    }
+
+    @Test fun replacementDirectoryWithMatchingTimestampsStillPublishesItsNewDescendants() = runBlocking<Unit> {
+        val old = fixture("shared/sub/old.txt")
+        scan(Scope.VERIFY)
+        val tree = File(root, "shared")
+        val sub = old.parentFile!!
+        val prior = sub.lastModified()
+        check(old.delete())
+        val fresh = fixture("shared/sub/new.txt")
+        check(sub.setLastModified(prior))
+        scan(repair(tree))
+        assertNotNull("a published tree is explicit even when a nested timestamp is unchanged", index.get(fresh.path))
+        assertNull(index.get(old.path))
+    }
 
     @Test fun appMoveIntoPreviouslyIgnoredDirectoryMustNotLeaveSearchableOrphan() = runBlocking<Unit> {
         val source = fixture("Download/secret.pdf")
@@ -578,6 +784,51 @@ class ScannerNativeTest {
         scan(Request(directories = publish.retry))
         assertFalse(checkNotNull(index.get(item.path)).pending)
         assertTrue(index.awaitingMedia(root).isEmpty())
+    }
+
+    @Test fun localEditDuringAnInterruptedBaselineInvalidatesItsStagedListingEvenAtTheSameTimestamp() =
+        runBlocking<Unit> {
+            val old = fixture("recent/old.txt")
+            val interrupted = fixture("recent/deep/stop.txt")
+            val parent = old.parentFile!!
+            failOn = interrupted.name
+            assertTrue(runCatching { scan(Scope.VERIFY) }.exceptionOrNull() is CancellationException)
+            assertTrue(index.canResume(root))
+            assertTrue(book.page(root, "").any { it.path == parent.path && it.staged && it.checked > 0 })
+            val stamp = parent.lastModified()
+            check(old.delete())
+            val fresh = fixture("recent/new.txt")
+            check(parent.setLastModified(stamp))
+            failOn = null
+            val local = scan(Request(directories = setOf(parent), shallow = true))
+            assertEquals("an edit must not bootstrap the volume", 0, local.directoriesEnumerated)
+            assertFalse(index.isReady(root))
+            scan(Scope.VERIFY)
+            assertTrue(index.isReady(root))
+            assertNotNull("the edit followed the staged listing", index.get(fresh.path))
+            assertNull("the retired file must not reappear on resume", index.get(old.path))
+            assertNotNull(index.get(interrupted.path))
+        }
+
+    @Test fun resumedBaselineDescendsOnlyIntoInvalidatedPublishedTrees() = runBlocking<Unit> {
+        val sibling = fixture("elsewhere/kept.txt")
+        val old = fixture("branch/published/sub/old.txt")
+        val stop = fixture("branch/published/sub/deep/stop.txt")
+        failOn = stop.name
+        assertTrue(runCatching { scan(Scope.VERIFY) }.exceptionOrNull() is CancellationException)
+        val sub = old.parentFile!!
+        val tree = sub.parentFile!!
+        val stamp = sub.lastModified()
+        check(old.delete())
+        val fresh = fixture("branch/published/sub/new.txt")
+        check(sub.setLastModified(stamp))
+        failOn = null
+        touched.clear()
+        scan(Request(directories = setOf(tree.parentFile!!, tree), publishedTrees = setOf(tree), shallow = true))
+        scan(Scope.VERIFY)
+        assertNotNull(index.get(fresh.path))
+        assertNull(index.get(old.path))
+        assertFalse("a sibling with a reusable staged listing should stay untouched", sibling.path in touched)
     }
 
     @Test fun losingTheFileIndexDuringAnInitialScanInvalidatesCleanDirectoryCheckpoints() = runBlocking<Unit> {

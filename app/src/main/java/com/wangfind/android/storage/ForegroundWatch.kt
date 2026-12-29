@@ -62,9 +62,9 @@ internal class ForegroundWatch(
     }
 
     @Synchronized
-    fun update(volumes: List<Volume>, current: File?, extras: Set<File>) {
+    fun update(volumes: List<Volume>, current: Set<File>, extras: Set<File>) {
         val paths = linkedSetOf<File>()
-        if (current != null) paths.add(current)
+        paths.addAll(current)
         volumes.forEach { v ->
             paths.add(v.dir)
             for (name in watchNames) paths.add(File(v.dir, name))

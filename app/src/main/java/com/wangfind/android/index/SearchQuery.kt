@@ -1,6 +1,8 @@
 package com.wangfind.android.index
 
 import com.wangfind.android.model.Sort
+import com.wangfind.android.storage.FileFacts
+import com.wangfind.android.storage.SourceRules
 import java.math.RoundingMode
 import java.time.DateTimeException
 import java.time.LocalDate
@@ -25,7 +27,8 @@ internal data class SearchQuery(
     val match: String,
     val hints: List<MatchTerm>,
     val pendingOnly: Boolean = false,
-    val sizePredicates: List<SizePredicate> = emptyList()
+    val sizePredicates: List<SizePredicate> = emptyList(),
+    val numericGrams: Boolean = false
 ) {
     companion object {
         // A wildcard must never bridge the filename and a pronunciation alias.
@@ -40,7 +43,7 @@ internal data class SearchQuery(
             "substr($TAIL,$CUT2+1) LIKE pat ESCAPE '!' END)"
         private val sizes = Regex("""^(>=|<=|>|<|=)?(\d{1,20}(?:\.\d{1,8})?)\s*([kmgt]?i?b?|[千兆])$""")
         private val dates = Regex("""^(>=|<=|>|<|=)?(\d{4}-\d{2}-\d{2}|today|yesterday|今天|昨天)$""")
-        private val apps = mapOf(
+        private val builtinApps = mapOf(
             "微信" to "微信", "wechat" to "微信", "qq" to "QQ", "chatgpt" to "ChatGPT",
             "蓝牙" to "蓝牙", "邮件" to "邮件", "下载" to "下载", "浏览器" to "浏览器", "未知" to "未知"
         )
@@ -76,6 +79,7 @@ internal data class SearchQuery(
             val tokens = linkedSetOf<String>()
             val hints = ArrayList<MatchTerm>()
             var pendingOnly = false
+            var numericGrams = false
             val sizePredicates = ArrayList<SizePredicate>()
             fun add(sql: String, vararg values: String) {
                 parts.add(sql)
@@ -152,12 +156,27 @@ internal data class SearchQuery(
                 return true
             }
 
+            // Match exact stored display labels, not lowercased labels accidentally produced
+            // by parsing. Keep legacy shortcuts, and allow explicit source:"App Name".
+            val configured = SourceRules.snapshot().map { it.label }.distinct().groupBy(::fold)
+            val visible by lazy { FileFacts.visibleAppLabelsSnapshot().values.distinct().groupBy(::fold) }
+            fun sources(value: String, includeVisible: Boolean = false): List<String> =
+                (listOfNotNull(builtinApps[value]) + configured[value].orEmpty() +
+                    if (includeVisible) visible[value].orEmpty() else emptyList())
+                    .distinct().take(16)
+            fun sourceClause(labels: List<String>) = if (labels.size == 1) "source=?"
+                else "source IN (${marks(labels.size)})"
+            fun addSources(labels: List<String>) {
+                add(sourceClause(labels), *labels.toTypedArray())
+                labels.forEach { hints.add(MatchTerm(MatchField.SOURCE, it)) }
+            }
+
             val input = words(query.trim())
             // Natural combinations such as “今天 pdf” and “微信 zip” mean a
             // file extension in a time/source context. Quotes force a filename.
             val natural = input.any { (word, quoted) ->
                 val term = fold(word)
-                !quoted && (term in apps || term in dateWords ||
+                !quoted && (sources(term).isNotEmpty() || term in dateWords ||
                     term.startsWith("date:") || term.startsWith("source:"))
             } && input.any { (word, quoted) -> !quoted && fold(word) in commonExtensions }
             for ((raw, quoted) in input) {
@@ -189,9 +208,14 @@ internal data class SearchQuery(
                             continue
                         }
                         "source", "来源" -> {
-                            val label = apps[value] ?: value
-                            add("source=?", label)
-                            hints.add(MatchTerm(MatchField.SOURCE, label))
+                            val separator = raw.indexOfAny(charArrayOf(':', '：'))
+                            val actual = raw.substring(separator + 1).trim()
+                            val candidates = sources(value, includeVisible = true)
+                            // Exact spelling disambiguates configured case variants. Unknown
+                            // labels can still be pasted exactly from an indexed source badge.
+                            val labels = if (actual in candidates) listOf(actual)
+                                else candidates.ifEmpty { listOf(actual, value).distinct() }
+                            addSources(labels)
                             continue
                         }
                         "size", "大小" -> if (size(value)) continue
@@ -219,15 +243,13 @@ internal data class SearchQuery(
                     path(raw, term)
                     continue
                 }
-                val source = if (!quoted && !named) apps[term] else null
-                if (source != null) {
+                val candidates = if (!quoted && !named) sources(term) else emptyList()
+                if (candidates.isNotEmpty()) {
                     // An app-name query also matches a real filename containing that word.
-                    if (natural) {
-                        add("source=?", source)
-                        hints.add(MatchTerm(MatchField.SOURCE, source))
-                    } else {
-                        add("(source=? OR instr(search_key,?)>0)", source, term)
-                        hints.add(MatchTerm(MatchField.TEXT, term, alternateSource = source))
+                    if (natural) addSources(candidates) else {
+                        add("(${sourceClause(candidates)} OR instr(search_key,?)>0)",
+                            *(candidates + term).toTypedArray())
+                        candidates.forEach { hints.add(MatchTerm(MatchField.TEXT, term, alternateSource = it)) }
                     }
                     continue
                 }
@@ -239,10 +261,12 @@ internal data class SearchQuery(
                 } else {
                     add("instr(search_key,?)>0", needle)
                 }
-                tokens.addAll(Grams.query(needle, fuzzy))
+                val grams = Grams.plan(needle, fuzzy)
+                tokens.addAll(grams.terms)
+                numericGrams = numericGrams || grams.numericSelection
             }
             return SearchQuery(parts, args, tokens.take(16).joinToString(" "), hints.distinct(),
-                pendingOnly, sizePredicates)
+                pendingOnly, sizePredicates, numericGrams)
         }
 
         private fun fuzzyPattern(text: String): String = buildString {

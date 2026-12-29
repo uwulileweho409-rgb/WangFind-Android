@@ -5,6 +5,9 @@ import android.content.Context
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.os.Build
+import android.provider.MediaStore
+import android.provider.Settings
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONException
@@ -88,6 +91,70 @@ internal class DirectoryBook(context: Context, name: String = "discovery.db") : 
         require(name.matches(Regex("""[a-zA-Z0-9_-]+\.db""")))
     }
 
+    private val app = context.applicationContext
+
+    /** A disconnected provider, a changed database or a reboot must defeat fast resume. */
+    fun mediaEpoch(volume: Volume): String? {
+        if (Build.VERSION.SDK_INT < 30 || volume.mediaName != "external_primary") return null
+        return try {
+            val boot = Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1)
+            if (boot < 0) return null
+            val version = MediaStore.getVersion(app, volume.mediaName)?.takeIf { it.isNotBlank() } ?: return null
+            val generation = MediaStore.getGeneration(app, volume.mediaName)
+            if (generation <= 0) null else "$boot:$generation:$version"
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        // Optional side cache. Keep the existing v2 checkpoint layout and upgrade path.
+        // Joining to a published checkpoint prevents reuse after interrupted enumeration.
+        if (!db.isReadOnly) {
+            db.execSQL("""CREATE TABLE IF NOT EXISTS hot_checks (
+                path TEXT PRIMARY KEY, checked INTEGER NOT NULL, elapsed INTEGER NOT NULL,
+                proof TEXT NOT NULL, children INTEGER NOT NULL
+            )""")
+            // A nanosecond ctime/mtime and inode proof disqualifies a restored
+            // directory timestamp without forcing every visit to enumerate files.
+            db.execSQL("""CREATE TABLE IF NOT EXISTS directory_proofs (
+                path TEXT PRIMARY KEY, checked INTEGER NOT NULL, proof TEXT NOT NULL
+            )""")
+        }
+    }
+
+    fun rememberHot(dir: File, checked: Long, elapsed: Long, proof: String, children: Int) {
+        writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO hot_checks(path,checked,elapsed,proof,children) VALUES(?,?,?,?,?)",
+            arrayOf(dir.path, checked, elapsed, proof, children)
+        )
+    }
+
+    fun invalidateHot(dir: File) {
+        writableDatabase.delete("hot_checks", "path=?", arrayOf(dir.path))
+    }
+
+    /** Count the actual child checkpoints, so a dropped child forces a real listing. */
+    fun hotChildren(root: String, dir: File, stamp: Long, elapsed: Long, proof: String): List<File>? {
+        if (stamp <= 0) return null
+        val count = readableDatabase.rawQuery(
+            """SELECT h.children FROM hot_checks h JOIN directories d ON d.path=h.path
+                WHERE d.root=? AND d.path=? AND d.stamp=? AND d.checked=h.checked
+                AND d.checked>0 AND d.staging=0 AND d.reopened IS NULL
+                AND h.proof=? AND h.elapsed BETWEEN ? AND ?""",
+            arrayOf(root, dir.path, stamp.toString(), proof, (elapsed - 120_000L).toString(), elapsed.toString())
+        ).use { if (it.moveToFirst()) it.getInt(0) else return null }
+        if (count !in 0..192) return null
+        if (count == 0) return emptyList()
+        val path = dir.path
+        val children = readableDatabase.rawQuery(
+            """SELECT path FROM directories WHERE root=? AND path>=? AND path<?
+                AND instr(substr(path,length(?)+2),'/')=0 LIMIT 193""",
+            arrayOf(root, "$path/", "${path}0", path)
+        ).use { rows -> buildList { while (rows.moveToNext()) add(File(rows.getString(0))) } }
+        return children.takeIf { it.size == count }
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE directories (
             path TEXT PRIMARY KEY, root TEXT NOT NULL, stamp INTEGER NOT NULL DEFAULT 0,
@@ -123,10 +190,16 @@ internal class DirectoryBook(context: Context, name: String = "discovery.db") : 
     }
 
     fun reset(root: String) {
+        writableDatabase.delete("directory_proofs", "path=? OR (path>=? AND path<?)",
+            arrayOf(root, "$root/", "${root}0"))
+        writableDatabase.delete("hot_checks", "path>=? AND path<?", arrayOf("$root/", "${root}0"))
         writableDatabase.delete("directories", "root = ?", arrayOf(root))
     }
 
-    fun track(root: String, paths: List<File>) {
+    fun track(
+        root: String, paths: List<File>, deferred: Set<String> = emptySet(),
+        includeStaged: Boolean = false, deferredTrees: List<File> = emptyList()
+    ) {
         if (paths.isEmpty()) return
         transaction { db ->
             db.compileStatement("INSERT OR IGNORE INTO directories(path,root) VALUES(?,?)").use { insert ->
@@ -134,6 +207,32 @@ internal class DirectoryBook(context: Context, name: String = "discovery.db") : 
                 for (file in paths) {
                     insert.bindString(1, file.path)
                     insert.executeInsert()
+                }
+            }
+            // Only invalidate the check time. A local edit during first indexing
+            // can also supersede a staged listing. Keep scope and staging evidence.
+            if (deferred.isNotEmpty()) {
+                val published = if (includeStaged) "" else " AND staging=0"
+                db.compileStatement(
+                    "UPDATE directories SET checked=0 WHERE root=? AND path=? AND checked>0$published"
+                ).use { mark ->
+                    mark.bindString(1, root)
+                    for (path in deferred) {
+                        mark.bindString(2, path)
+                        mark.executeUpdateDelete()
+                    }
+                }
+            }
+            if (deferredTrees.isNotEmpty()) {
+                db.compileStatement(
+                    "UPDATE directories SET checked=0 WHERE root=? AND path>=? AND path<? AND checked>0"
+                ).use { mark ->
+                    mark.bindString(1, root)
+                    for (tree in deferredTrees) {
+                        mark.bindString(2, tree.path + "/")
+                        mark.bindString(3, tree.path + "0")
+                        mark.executeUpdateDelete()
+                    }
                 }
             }
         }
@@ -171,25 +270,48 @@ internal class DirectoryBook(context: Context, name: String = "discovery.db") : 
         return dirty.keys
     }
 
-    data class Checkpoint(val path: String, val stamp: Long, val checked: Long, val staged: Boolean)
+    data class Checkpoint(val path: String, val stamp: Long, val checked: Long, val staged: Boolean,
+        val proof: String? = null)
 
-    fun page(root: String, after: String): List<Checkpoint> {
+    fun page(root: String, after: String): List<Checkpoint> = readPage(readableDatabase, root, after)
+
+    /**
+     * The proof side table was added without changing the v2 directory schema.
+     * SQLiteOpenHelper may return a read-only legacy database (e.g. storage
+     * pressure); onOpen cannot create the optional table then. Read its existing
+     * scoped checkpoints conservatively, with no proof, without swallowing
+     * permission, corruption or other SQL failures.
+     */
+    internal fun readPage(db: SQLiteDatabase, root: String, after: String): List<Checkpoint> {
         val result = ArrayList<Checkpoint>(256)
-        readableDatabase.rawQuery(
-            "SELECT path,stamp,checked,staging FROM directories WHERE root=? AND path>? ORDER BY path LIMIT 256",
-            arrayOf(root, after)
-        ).use { c ->
-            while (c.moveToNext()) result.add(Checkpoint(c.getString(0), c.getLong(1), c.getLong(2), c.getLong(3) != 0L))
+        val proofTableAvailable = !db.isReadOnly || db.rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='directory_proofs'", null
+        ).use { it.moveToFirst() }
+        val sql = if (proofTableAvailable) {
+            """SELECT d.path,d.stamp,d.checked,d.staging,p.proof FROM directories d
+                LEFT JOIN directory_proofs p ON d.path=p.path AND d.checked=p.checked AND d.staging=0
+                WHERE d.root=? AND d.path>? ORDER BY d.path LIMIT 256"""
+        } else {
+            """SELECT path,stamp,checked,staging,NULL FROM directories
+                WHERE root=? AND path>? ORDER BY path LIMIT 256"""
+        }
+        db.rawQuery(sql, arrayOf(root, after)).use { c ->
+            while (c.moveToNext()) result.add(Checkpoint(c.getString(0), c.getLong(1), c.getLong(2),
+                c.getLong(3) != 0L, c.getString(4)))
         }
         return result
     }
 
     fun forget(path: String) {
+        writableDatabase.delete("directory_proofs", "path=? OR (path>=? AND path<?)",
+            arrayOf(path, "$path/", "${path}0"))
+        writableDatabase.delete("hot_checks", "path=? OR (path>=? AND path<?)", arrayOf(path, "$path/", "${path}0"))
         writableDatabase.delete("directories", "path=? OR (path>=? AND path<?)", arrayOf(path, "$path/", "${path}0"))
     }
 
     fun stage(
-        root: String, file: File, stamp: Long, time: Long, batch: Long, reopened: ReopenedScope? = null
+        root: String, file: File, stamp: Long, time: Long, batch: Long, reopened: ReopenedScope? = null,
+        proof: String? = null
     ) {
         val row = ContentValues().apply {
             put("path", file.path)
@@ -199,7 +321,16 @@ internal class DirectoryBook(context: Context, name: String = "discovery.db") : 
             put("staging", batch)
             if (reopened != null) put("reopened", reopened.encode())
         }
-        check(writableDatabase.insertWithOnConflict("directories", null, row, SQLiteDatabase.CONFLICT_REPLACE) > 0L)
+        transaction { db ->
+            // Neither an old proof nor a new staged proof can certify a cancelled
+            // listing. The page query joins only a fully committed checkpoint.
+            db.delete("directory_proofs", "path=?", arrayOf(file.path))
+            check(db.insertWithOnConflict("directories", null, row, SQLiteDatabase.CONFLICT_REPLACE) > 0L)
+            if (time > 0L && proof != null) db.execSQL(
+                "INSERT INTO directory_proofs(path,checked,proof) VALUES(?,?,?)",
+                arrayOf(file.path, time, proof)
+            )
+        }
     }
 
     fun invalidateInterrupted(root: String) {

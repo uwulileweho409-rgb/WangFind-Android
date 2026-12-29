@@ -39,7 +39,7 @@ class PreviewActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val path = intent.getStringExtra("path").orEmpty()
+        val target = PreviewTarget.from(intent)
         val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
         val mode = UserOptions(this).theme
@@ -64,12 +64,12 @@ class PreviewActivity : ComponentActivity() {
                 ) else palette
                 MaterialTheme(colorScheme = colors) {
                     Surface(Modifier.fillMaxSize()) {
-                        PreviewScreen(path, generation, active) { onBackPressedDispatcher.onBackPressed() }
+                        PreviewScreen(target, generation, active) { onBackPressedDispatcher.onBackPressed() }
                     }
                 }
             }
         }
-        watchPreviewAccess { allowed ->
+        watchPreviewAccess(target) { allowed ->
             if (allowed) generation++
             active = allowed
         }
@@ -77,8 +77,9 @@ class PreviewActivity : ComponentActivity() {
 }
 
 @Composable
-private fun PreviewScreen(path: String, generation: Int, active: Boolean, back: () -> Unit) {
+private fun PreviewScreen(target: PreviewTarget?, generation: Int, active: Boolean, back: () -> Unit) {
     val context = LocalContext.current.applicationContext
+    val path = target?.path.orEmpty()
     val title = if (active) remember(path) {
         displayText(File(path).name).ifBlank { "文件预览" }
     } else "文件预览"
@@ -87,7 +88,7 @@ private fun PreviewScreen(path: String, generation: Int, active: Boolean, back: 
     val result: Preview = if (active) {
         key(generation, page, attempt) {
             val content by produceState<Preview>(Preview.Loading) {
-                value = PreviewReader.read(context, path, page)
+                value = PreviewReader.read(context, path, page, target)
             }
             content
         }

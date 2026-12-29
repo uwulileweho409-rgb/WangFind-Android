@@ -13,6 +13,8 @@ import androidx.work.WorkerParameters
 import androidx.work.await
 import com.wangfind.android.index.FileIndex
 import com.wangfind.android.storage.GrantMonitor
+import com.wangfind.android.storage.SourceRuleStore
+import com.wangfind.android.storage.SourceRules
 import com.wangfind.android.storage.SyncEngine
 import com.wangfind.android.storage.UserOptions
 import com.wangfind.android.storage.Volumes
@@ -29,6 +31,15 @@ class WangFind : Application(), Configuration.Provider {
     override val workManagerConfiguration: Configuration by lazy {
         Configuration.Builder().setMinimumLoggingLevel(Log.ERROR).build()
     }
+    /** Load the small, private source registry before any provider or scanner uses FileFacts. */
+    override fun onCreate() {
+        super.onCreate()
+        // A malformed registry must not crash startup or overwrite its saved bytes. The
+        // store marks the last valid snapshot unreadable; the sync engine preserves
+        // existing source metadata and retries when storage becomes readable again.
+        runCatching { SourceRuleStore(this).load() }.onFailure { SourceRules.markRegistryUnreadable() }
+    }
+
     val processScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     internal val documents by lazy { com.wangfind.android.storage.DocumentRegistry(this) }
     internal val tasks by lazy { com.wangfind.android.jobs.OperationQueue(this) }

@@ -23,9 +23,118 @@ internal data class MediaDirectory(
     val lifecycle: Map<String, LifecycleEvidence> = emptyMap()
 )
 
+/** Generation is a provider hint, not evidence that a file exists or was deleted. */
+internal data class MediaGeneration(val version: String, val value: Long)
+internal data class MediaCursor(val version: String, val completed: Long, val through: Long, val afterId: Long) {
+    fun valid(): Boolean = version.isNotBlank() && version.length <= 1024 &&
+        completed >= 0L && through >= completed && afterId >= 0L &&
+        (through != completed || afterId == 0L)
+}
+internal data class MediaDelta(
+    val parents: Set<File>, val checkpoint: MediaCursor, val more: Boolean, val uncertainEmpty: Boolean = false
+)
+
 /** Best-effort supplement. Filesystem enumeration remains authoritative even with zero media rows. */
-class MediaCatalog internal constructor(private val query: MediaQuery) {
-    constructor(context: Context) : this(context.contentResolver::query)
+class MediaCatalog internal constructor(
+    private val generationProbe: (Volume) -> MediaGeneration?,
+    private val query: MediaQuery
+) {
+    internal constructor(query: MediaQuery) : this({ null }, query)
+    constructor(context: Context) : this({ volume ->
+        if (Build.VERSION.SDK_INT < 30) null else try {
+            val version = MediaStore.getVersion(context, volume.mediaName).orEmpty()
+            val generation = MediaStore.getGeneration(context, volume.mediaName)
+            MediaGeneration(version, generation).takeIf {
+                it.version.isNotBlank() && it.version.length <= 1024 && it.value >= 0L
+            }
+        } catch (_: RuntimeException) {
+            null
+        }
+    }, context.contentResolver::query)
+
+    internal fun generation(volume: Volume): MediaGeneration? =
+        generationProbe(volume)?.takeIf { it.version.isNotBlank() && it.version.length <= 1024 && it.value >= 0L }
+
+    /**
+     * Read one bounded, sorted generation window. The scanner publishes the
+     * returned cursor only after filesystem observations and SQLite commit.
+     * A row modified beyond the frozen upper bound belongs to the next window.
+     * Deletions have no row to return; checkpoint/observer compensation remains required.
+     */
+    internal suspend fun generationChanges(
+        volume: Volume, previous: MediaCursor?, current: MediaGeneration
+    ): MediaDelta? {
+        val usable = previous?.takeIf {
+            it.valid() && it.version == current.version && it.through <= current.value
+        }
+        val completed = usable?.completed ?: 0L
+        val through = usable?.through?.takeIf { it > completed } ?: current.value
+        val after = if (usable != null && usable.through > completed) usable.afterId else 0L
+        if (through == completed) {
+            return MediaDelta(emptySet(), MediaCursor(current.version, completed, completed, 0L), false)
+        }
+        val context = currentCoroutineContext()
+        return try {
+            cancellableRead { signal ->
+                val uri = MediaStore.Files.getContentUri(volume.mediaName)
+                val options = arguments(
+                    "_id > ? AND ((generation_added > ? AND generation_added <= ?) OR " +
+                        "(generation_modified > ? AND generation_modified <= ?))",
+                    listOf(after, completed, through, completed, through).map { it.toString() }.toTypedArray()
+                )
+                options.putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "_id ASC")
+                options.putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+                options.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                val parents = linkedSetOf<File>()
+                var last = after
+                var rows = 0
+                var more = false
+                val cursor = query(uri, arrayOf("_id", "relative_path", "generation_added", "generation_modified"),
+                    options, signal) ?: return@cancellableRead null
+                cursor.use { c ->
+                    while (c.moveToNext()) {
+                        context.ensureActive()
+                        if (c.isNull(0) || c.isNull(2) || c.isNull(3)) return@cancellableRead null
+                        val id = c.getLong(0)
+                        val added = c.getLong(2)
+                        val modified = c.getLong(3)
+                        // Protect against OEMs ignoring selection or sorting. Missing
+                        // or misordered evidence cannot move the durable cursor.
+                        if (id <= last || (added !in (completed + 1)..through &&
+                                modified !in (completed + 1)..through)) return@cancellableRead null
+                        val parent = mediaParent(volume, c.getString(1) ?: "", relative = true)
+                        if (rows >= 2048 || parent != null && parent !in parents && parents.size >= 96) {
+                            more = true
+                            break
+                        }
+                        if (parent != null) parents.add(parent)
+                        rows++
+                        last = id
+                    }
+                }
+                val next = if (more) MediaCursor(current.version, completed, through, last)
+                    else MediaCursor(current.version, through, through, 0L)
+                // A generation which advanced while reading is consumed by a later page.
+                MediaDelta(parents, next, more || through < current.value, uncertainEmpty = rows == 0)
+            }
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (_: RuntimeException) {
+            context.ensureActive()
+            null
+        }
+    }
+
+    private fun mediaParent(volume: Volume, path: String, relative: Boolean): File? {
+        if (relative && path.startsWith('/')) return null
+        val dir = if (relative) File(volume.dir, path) else File(path).parentFile ?: return null
+        if (!Boundaries.within(dir.path, volume.root)) return null
+        val parts = dir.path.removePrefix(volume.root).trim('/').split('/')
+        if (parts.any { it == "." || it == ".." || '\u0000' in it || Boundaries.internal(it) }) return null
+        if (parts.first().equals("Android", ignoreCase = true) &&
+            parts.getOrNull(1)?.lowercase(Locale.ROOT) in setOf("data", "obb", "sandbox")) return null
+        return dir
+    }
 
     // Run on the scanner's IO dispatcher. A completion listener on its Job would be
     // too late: a blocked query must observe cancellation before the coroutine exits.
@@ -138,7 +247,7 @@ class MediaCatalog internal constructor(private val query: MediaQuery) {
 
     /** Get the parents of recent media events, never the contents or names for logging. */
     @Suppress("DEPRECATION")
-    suspend fun changedParents(volume: Volume, since: Long): Set<File> {
+    suspend fun changedParents(volume: Volume, since: Long, onIncomplete: () -> Unit = {}): Set<File> {
         val result = linkedSetOf<File>()
         val uri = MediaStore.Files.getContentUri(volume.mediaName)
         val stamp = (since / 1000 - 2).coerceAtLeast(0).toString()
@@ -149,26 +258,24 @@ class MediaCatalog internal constructor(private val query: MediaQuery) {
             cancellableRead { signal ->
                 val options = arguments("date_added >= ? OR date_modified >= ?", arrayOf(stamp, stamp))
                 options.putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "date_added DESC")
-                query(uri, arrayOf(field), options, signal)?.use { c ->
+                val cursor = query(uri, arrayOf(field), options, signal) ?: return@cancellableRead onIncomplete()
+                cursor.use { c ->
                     var rows = 0
                     while (rows++ < 2048 && result.size < 96 && c.moveToNext()) {
                         context.ensureActive()
                         val path = c.getString(0) ?: continue
-                        if (relative && path.startsWith('/')) continue
-                        val dir = if (relative) File(volume.dir, path) else File(path).parentFile ?: continue
-                        if (!Boundaries.within(dir.path, volume.root)) continue
-                        val parts = dir.path.removePrefix(volume.root).trim('/').split('/')
-                        if (parts.any { it == "." || it == ".." || '\u0000' in it || Boundaries.internal(it) }) continue
-                        if (parts.first().equals("Android", ignoreCase = true) &&
-                            parts.getOrNull(1)?.lowercase(Locale.ROOT) in setOf("data", "obb", "sandbox")) continue
-                        result.add(dir)
+                        mediaParent(volume, path, relative)?.let(result::add)
                     }
+                    // A bounded query is still useful for prioritization. It must not
+                    // authorize a fast resume of any directory it may have omitted.
+                    if (rows > 2048 || result.size >= 96) onIncomplete()
                 }
             }
         } catch (ex: CancellationException) {
             throw ex
         } catch (_: RuntimeException) {
             context.ensureActive()
+            onIncomplete()
         }
         return result
     }

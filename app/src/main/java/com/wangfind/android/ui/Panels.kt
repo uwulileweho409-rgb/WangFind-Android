@@ -8,11 +8,15 @@ import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.wangfind.android.model.Action
+import com.wangfind.android.model.DirectoryTarget
 import com.wangfind.android.model.Entry
 import com.wangfind.android.model.mayPurge
 import com.wangfind.android.model.Op
@@ -30,23 +34,27 @@ internal sealed interface Panel {
     data object Size : Panel
     data object Roots : Panel
     data object Trail : Panel
-    data object View : Panel
+    data class View(val target: DirectoryTarget?) : Panel
     data object Selection : Panel
     data object SelectionLimit : Panel
     data object Order : Panel
-    data object New : Panel
+    data class New(val target: DirectoryTarget?) : Panel
+    data object Sources : Panel
     data object Rules : Panel
     data object Rebuild : Panel
     data object ClearHistory : Panel
     data class Menu(val entries: List<Entry>) : Panel
     data class Details(val item: Entry) : Panel
-    data class Name(val kind: Naming, val entries: List<Entry> = emptyList()) : Panel
+    data class Name(
+        val kind: Naming, val entries: List<Entry> = emptyList(), val target: DirectoryTarget? = null
+    ) : Panel
     data class Remove(val entries: List<Entry>, val purge: Boolean) : Panel
-    data class Move(val path: String, val count: Int) : Panel {
+    data class Move(val request: Action.Paste) : Panel {
         // An empty directory can be temporarily loading again during a background scan.
         // Keep the user's question, but never send a move while the destination is pending.
         fun currentFor(state: UiState): Boolean = state.directoryInScope && !state.picking &&
-            state.path == path && count > 0 && state.clipboard == count && state.cut
+            !state.selecting && state.selected.isEmpty() && request.matchesDestination(state.path, state.directoryTarget) &&
+            request.cut && request.matchesClipboard(state)
 
         fun canConfirm(state: UiState): Boolean =
             currentFor(state) && !state.loading && state.job == null
@@ -74,29 +82,51 @@ internal fun PanelHost(
     set: (Panel?) -> Unit,
     onAction: (Action) -> Unit,
 ) {
-    fun close() = set(null)
-    fun dispatch(action: Action) {
-        close()
-        if (action is Action.Do && action.entries.size == 1) {
-            // Forward current scanner metadata after checking that the displayed file is unchanged.
-            val target = action.entries.single()
-            val current = state.items.firstOrNull { it.path == target.path } ?: return
-            onAction(if (current === target) action else action.copy(entries = listOf(current)))
-        } else onAction(action)
-    }
-    if (remember(panel, state.items) { panel.hasChangedTargets(state.items) }) {
+    // Once a different target was observed, another page cannot revive this prompt.
+    val rejected = remember(panel) { mutableStateOf<Entry?>(null) }
+    val conflict = rejected.value ?: remember(panel, state.items) { panel.targetConflict(state.items) }
+    if (conflict != null) {
+        SideEffect { rejected.value = conflict }
         AlertDialog(
-            onDismissRequest = ::close,
+            onDismissRequest = { set(null) },
             title = { Text("文件状态已变化") },
-            text = { Text("文件已变更或不在当前列表中。请核对后重新选择。") },
-            confirmButton = { TextButton(onClick = ::close) { Text("返回列表") } },
+            text = { Text(when {
+                conflict.pending -> "文件仍在写入，请完成后再试。"
+                state.page == Page.TRASH -> "回收记录已变化，未执行操作。"
+                else -> "原文件已被替换或修改，请重新选择。"
+            }) },
+            confirmButton = { TextButton(onClick = { set(null) }) { Text("返回列表") } },
         )
         return
     }
     key(panel) {
+        // A dialog can transition or submit only once. Disposing it (including
+        // a replacement or revocation) retires captured callbacks synchronously.
+        val open = remember { mutableStateOf(true) }
+        DisposableEffect(Unit) { onDispose { open.value = false } }
+        fun transition(next: Panel?) {
+            if (!open.value) return
+            open.value = false
+            set(next)
+        }
+        fun close() = transition(null)
+        fun dispatch(action: Action) {
+            if (!open.value) return
+            close()
+            if (action is Action.Do && action.op == Op.LOCATE && action.entries.singleOrNull()?.pending == true) {
+                // A pending file may only navigate to its currently listed parent.
+                val pending = action.entries.single()
+                val row = state.items.singleOrNull { it.path == pending.path && it.pending } ?: return
+                onAction(action.copy(entries = listOf(row)))
+            } else onAction(action)
+        }
         when (panel) {
             Panel.Filters -> Sheet(::close) {
-                DateFilters(state.filter, state.page == Page.SEARCH) { dispatch(Action.ApplyFilter(it)) }
+                DateFilters(
+                    state.filter, state.page == Page.SEARCH,
+                    state.sourceLabels + state.items.map { it.source },
+                    manageSources = if (state.picking) null else ({ set(Panel.Sources) }),
+                ) { dispatch(Action.ApplyFilter(it)) }
             }
             Panel.Size -> Sheet(::close) {
                 SizeOptions(SizeQuery(state.query)) { dispatch(Action.Search(it)) }
@@ -108,13 +138,13 @@ internal fun PanelHost(
                     Option(Icons.Default.Storage, name, displayText(path)) { dispatch(Action.Browse(path)) }
                 }
             }
-            Panel.View -> Sheet(::close) { ViewOptions(state, ::dispatch) { set(Panel.Selection) } }
+            is Panel.View -> Sheet(::close) { ViewOptions(state, panel.target, ::dispatch) { set(Panel.Selection) } }
             Panel.Selection -> Sheet(::close) { SelectionOptions(state, ::dispatch) }
             Panel.SelectionLimit -> SelectionLimit(::close)
             Panel.Order -> Sheet(::close) {
                 Section("排序方式")
-                Sort.entries.forEach { order ->
-                    val current = order == state.sort
+                Sort.entries.filter { it.displayOrderFor(state.page) == it }.forEach { order ->
+                    val current = order == state.sort.displayOrderFor(state.page)
                     val icon = when (order) {
                         Sort.NAME -> Icons.Default.SortByAlpha
                         Sort.SIZE -> Icons.Default.DataUsage
@@ -127,11 +157,17 @@ internal fun PanelHost(
                     ) { dispatch(Action.Order(order)) }
                 }
             }
-            Panel.New -> Sheet(::close) {
+            is Panel.New -> Sheet(::close) {
                 Section("新建或导入", displayText(state.path))
-                Option(Icons.Default.CreateNewFolder, "新建文件夹") { set(Panel.Name(Naming.DIRECTORY)) }
-                Option(Icons.AutoMirrored.Filled.NoteAdd, "新建文件") { set(Panel.Name(Naming.FILE)) }
-                Option(Icons.Default.FileDownload, "从系统文件选择器导入") { dispatch(Action.Import) }
+                if (panel.target != null) {
+                    Option(Icons.Default.CreateNewFolder, "新建文件夹") {
+                        transition(Panel.Name(Naming.DIRECTORY, target = panel.target))
+                    }
+                    Option(Icons.AutoMirrored.Filled.NoteAdd, "新建文件") {
+                        transition(Panel.Name(Naming.FILE, target = panel.target))
+                    }
+                    Option(Icons.Default.FileDownload, "从系统文件选择器导入") { dispatch(Action.Import(panel.target)) }
+                } else Hint("无法确认目标文件夹，请重新选择")
                 Option(Icons.Default.AddBox, "新建标签页") { dispatch(Action.AddTab) }
             }
             Panel.Rebuild -> Confirm(
@@ -142,21 +178,27 @@ internal fun PanelHost(
                 "清空搜索历史？", "已保存的搜索词将从本机移除。此操作无法撤销。", "清空", ::close,
                 danger = true,
             ) { dispatch(Action.ClearHistory) }
+            Panel.Sources -> SourceManagementDialog(
+                close = ::close, onChanged = { onAction(Action.SourceRulesChanged) },
+                onRefresh = { onAction(Action.RefreshSourceClassification) }
+            )
             Panel.Rules -> IgnoreDialog(state.ignored, ::close) { dispatch(Action.Ignore(it)) }
             is Panel.Menu -> Sheet(::close) {
-                ItemMenu(panel.entries, state, ::dispatch, set)
+                ItemMenu(panel.entries, state, ::dispatch, ::transition)
             }
             is Panel.Details -> Sheet(::close) {
                 Properties(panel.item, state.page) { op -> dispatch(Action.Do(op, listOf(panel.item))) }
             }
-            is Panel.Name -> NameDialog(panel, ::close, ::dispatch)
+            is Panel.Name -> NameDialog(
+                panel, ::close, ::dispatch, enabled = panel.entries.isNotEmpty() || state.directoryAvailable
+            )
             is Panel.Move -> {
                 val valid = panel.canConfirm(state)
                 Confirm(
-                    "移动 ${panel.count} 项？",
-                    "目标文件夹\n${displayText(panel.path)}\n\n移动成功后，原位置将不再保留这些项目。跨存储移动会将原件放入原存储的回收站。",
+                    "移动 ${panel.request.count} 项？",
+                    "目标文件夹\n${displayText(panel.request.path)}\n\n移动成功后，原位置将不再保留这些项目。跨存储移动会将原件放入原存储的回收站。",
                     "移动", ::close, enabled = valid,
-                ) { if (valid) dispatch(Action.Paste) }
+                ) { if (valid) dispatch(panel.request) }
             }
             is Panel.Remove -> {
                 val purge = panel.purge

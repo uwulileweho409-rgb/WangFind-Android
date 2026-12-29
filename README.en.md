@@ -4,8 +4,14 @@
 
 An offline Android file manager for finding recent downloads and searching Chinese filenames by pinyin. Browse folders, select multiple files, copy, move, rename, restore from trash and work with ZIP archives.
 
-**0.1.0-dev12 · Android 8.0+ · Developer preview**  
+**0.1.0-dev14 · Android 8.0+ · Developer preview**  
 Test on spare copies. Full validation on Huawei hardware is pending. No stable APK is offered here.
+
+## What's new in dev14
+
+Search selections survive refreshes, sorting and pagination. Trash confirmations stay open when unrelated folders change. Operations still check for replaced files and revoked access. This release also improves multi-window updates, batch rename recovery messages and ZIP input checks.
+
+This source preview includes regression tests. The development build passed 197 targeted cases. A same-key upgrade from dev13 was verified on an Android 12 emulator. Local debug builds use a different signing key. See the [changelog](CHANGELOG.md).
 
 ## Try it
 
@@ -15,7 +21,7 @@ Wait for the initial local index. Search for `bysj` or `biyesheji` to find 毕�
 
 <img src="docs/delivery/dev12/screens/picker-title-320-f200.png" width="210" alt="大字号文件选择器 · File picker at 200% font size">
 
-Landscape search and large-text picker with synthetic data.
+dev12 screenshots. Landscape search and large-text picker with synthetic data.
 
 ## Privacy and limitations
 

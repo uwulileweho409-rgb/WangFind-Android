@@ -26,6 +26,88 @@ class OperationIntegrityTest {
         assertTrue(previous.matches(file.toPath().stat()))
     }
 
+    @Test fun createChecksLiveGrantBeforeCreatingFileOrFolder() {
+        for (directory in listOf(false, true)) {
+            val target = File(volume, "new-$directory")
+            val denied = FileOps(roots, receipts).onCommitCheck { throw SecurityException("revoked") }
+            assertThrows(SecurityException::class.java) { denied.create(volume, target.name, directory) }
+            assertFalse(target.exists())
+        }
+    }
+
+    @Test fun createRefusesReboundParentDuringFinalGrantCheck() {
+        val parent = File(volume, "before").apply { assertTrue(mkdir()) }
+        val original = File(volume, "saved")
+        val ops = FileOps(roots, receipts).onCommitCheck {
+            Files.move(parent.toPath(), original.toPath())
+            assertTrue(parent.mkdir())
+        }
+        assertThrows(IOException::class.java) { ops.create(parent, "child", false) }
+        assertFalse(File(parent, "child").exists())
+        assertFalse(File(original, "child").exists())
+    }
+
+    @Test fun sameVolumeMoveRechecksLiveAuthorizationBeforeRetiringSource() {
+        val source = File(volume, "memo.txt").apply { writeText("synthetic") }
+        val target = File(volume, "folder").apply { mkdir() }
+        val denied = FileOps(roots, receipts).onCommitCheck { throw SecurityException("revoked") }
+        // Ensure the fixture exercises a true same-device move, not a cross-volume fallback.
+        assertTrue(SafeFiles(roots, receipts).sameVolume(source.toPath(), target.toPath()))
+        assertThrows(SecurityException::class.java) { denied.move(source, target) }
+        assertEquals("synthetic", source.readText())
+        assertFalse(File(target, source.name).exists())
+    }
+
+    @Test fun liveGrantLostAfterTrashSecondDigestMustKeepSource() {
+        val bytes = ByteArray(512 * 1024 + 9) { 18 }
+        val source = File(volume, "late-auth.bin").apply { writeBytes(bytes) }
+        val meter = VerificationProgress {}
+        var calls = 0
+        val denied = FileOps(roots, receipts, progress = meter).onCommitCheck {
+            calls++
+            if (meter.bytesRead >= bytes.size * 2L) throw SecurityException("late revocation")
+        }
+        assertThrows(SecurityException::class.java) { denied.trash(source) }
+        assertEquals(2, calls)
+        assertEquals(bytes.size * 2L, meter.bytesRead)
+        assertArrayEquals(bytes, source.readBytes())
+        assertTrue(denied.listTrash().isEmpty())
+    }
+
+    @Test fun liveGrantLostAfterRestoreSecondDigestMustKeepPayload() {
+        val bytes = ByteArray(512 * 1024 + 9) { 19 }
+        val source = File(volume, "late-restore.bin").apply { writeBytes(bytes) }
+        val client = FileOps(roots, receipts)
+        val receipt = client.trash(source)
+        val meter = VerificationProgress {}
+        var calls = 0
+        val denied = FileOps(roots, receipts, progress = meter).onCommitCheck {
+            calls++
+            if (meter.bytesRead >= bytes.size * 2L) throw SecurityException("late revocation")
+        }
+        assertThrows(SecurityException::class.java) { denied.restore(receipt.id) }
+        assertEquals(2, calls)
+        assertEquals(bytes.size * 2L, meter.bytesRead)
+        assertFalse(source.exists())
+        assertArrayEquals(bytes, client.restore(receipt.id).readBytes())
+    }
+
+    @Test fun liveGrantLostAfterFinalCopyDigestMustPreventPublication() {
+        val bytes = ByteArray(512 * 1024 + 9) { 20 }
+        val source = File(volume, "late-copy.bin").apply { writeBytes(bytes) }
+        val meter = VerificationProgress {}
+        var calls = 0
+        val denied = FileOps(roots, receipts, progress = meter).onCommitCheck {
+            calls++
+            if (meter.bytesRead >= bytes.size * 2L) throw SecurityException("late revocation")
+        }
+        assertThrows(SecurityException::class.java) { denied.copy(source, card) }
+        assertEquals(2, calls)
+        assertEquals(bytes.size * 2L, meter.bytesRead)
+        assertArrayEquals(bytes, source.readBytes())
+        assertFalse(File(card, source.name).exists())
+    }
+
     @Test fun anEditDuringOrdinaryCopyCannotPublishATornDocument() {
         val source = File(volume, "report.bin")
         val original = ByteArray(512 * 1024 + 7) { 17 }

@@ -11,12 +11,14 @@ import android.media.ExifInterface
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
+import com.wangfind.android.WangFind
 import com.wangfind.android.ops.ArchiveItem
 import com.wangfind.android.ops.FileOps
 import com.wangfind.android.storage.Boundaries
+import com.wangfind.android.storage.Facts
 import com.wangfind.android.storage.FileFacts
+import com.wangfind.android.storage.StaleEntry
 import com.wangfind.android.storage.Volume
-import com.wangfind.android.storage.Volumes
 import java.io.File
 import java.io.FileDescriptor
 import java.io.IOException
@@ -47,47 +49,48 @@ internal object PreviewReader {
     private val decodeLock = Mutex()
     private val budget get() = pixelBudget(Runtime.getRuntime().maxMemory())
 
-    suspend fun read(context: Context, path: String, page: Int): Preview = withContext(Dispatchers.IO) {
+    suspend fun read(
+        context: Context, path: String, page: Int, target: PreviewTarget? = null
+    ): Preview = withContext(Dispatchers.IO) {
         val job = currentCoroutineContext()
         try {
             decodeLock.withLock {
                 job.ensureActive()
-                val volumes = Volumes.list(context)
-                if (volumes.isEmpty()) throw SecurityException()
+                if (target == null || target.path != path) throw StaleEntry()
+                val app = context.applicationContext as WangFind
+                val volumes = target.volumes(app)
                 val ops = FileOps(volumes.map { it.dir }, File(context.filesDir, "operations"),
                     cancelled = { !job.isActive })
                 val file = ops.checked(Boundaries.checked(File(path), volumes, allowRoot = false))
-                (context.applicationContext as com.wangfind.android.WangFind).readiness.requireReady(file, volumes)
-                val attrs = Os.lstat(file.path)
-                if (!OsConstants.S_ISREG(attrs.st_mode)) throw PreviewProblem("只能预览普通文件。")
+                app.readiness.requireReady(file, volumes)
+                target.check(app, file)
                 val format = formatFor(file.name, FileFacts.mime(file.name))
-                if ((format == Format.IMAGE || format == Format.PDF) && attrs.st_size > 160L * 1024 * 1024) {
+                if ((format == Format.IMAGE || format == Format.PDF) && target.facts.bytes > 160L * 1024 * 1024) {
                     throw PreviewProblem("文件大于 160 MB，请用专用应用打开。")
                 }
+                fun open() = readOnly(file, volumes, target.facts)
                 val result = when (format) {
                     Format.ARCHIVE -> {
                         val items = ops.listArchive(file, MAX_ARCHIVE_ITEMS + 1)
                         Preview.Archive(items.take(MAX_ARCHIVE_ITEMS), items.size > MAX_ARCHIVE_ITEMS)
                     }
-                    Format.TEXT -> ParcelFileDescriptor.AutoCloseInputStream(readOnly(file, volumes)).use {
+                    Format.TEXT -> ParcelFileDescriptor.AutoCloseInputStream(open()).use {
                         Preview.TextFile(decodeText(it))
                     }
-                    Format.IMAGE -> readOnly(file, volumes).use { image(it.fileDescriptor) }
-                    Format.PDF -> readOnly(file, volumes).use { pdf(it, page) }
+                    Format.IMAGE -> open().use { image(it.fileDescriptor) }
+                    Format.PDF -> open().use { pdf(it, page) }
                     Format.UNSUPPORTED -> throw PreviewProblem("暂不支持这种文件。请返回并选择「其他应用打开」。")
                 }
                 job.ensureActive()
-                val after = Os.lstat(Boundaries.checked(file, volumes, allowRoot = false).path)
-                if (!Volumes.granted(context) || attrs.st_dev != after.st_dev || attrs.st_ino != after.st_ino ||
-                    attrs.st_size != after.st_size || attrs.st_mtime != after.st_mtime) {
-                    throw IOException("内容已变化")
-                }
+                target.check(app, Boundaries.checked(file, target.volumes(app), allowRoot = false))
                 result
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (problem: PreviewProblem) {
             Preview.Problem(problem.explanation)
+        } catch (_: StaleEntry) {
+            Preview.Problem("文件已变化或暂不可用，请返回后重新选择。")
         } catch (_: SecurityException) {
             Preview.Problem("无法访问这个文件。请检查存储授权和文件位置。", retry = true)
         } catch (_: OutOfMemoryError) {
@@ -98,12 +101,13 @@ internal object PreviewReader {
     }
 
     // O_NONBLOCK also prevents a replaced FIFO from hanging the worker between validation and open.
-    internal fun readOnly(file: File, volumes: List<Volume>): ParcelFileDescriptor {
+    internal fun readOnly(file: File, volumes: List<Volume>, expected: Facts? = null): ParcelFileDescriptor {
         val flags = OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or
             (if (android.os.Build.VERSION.SDK_INT >= 27) OsConstants.O_CLOEXEC else 0) or OsConstants.O_NONBLOCK
         val fd = Os.open(file.path, flags, 0)
         try {
             val opened = Os.fstat(fd)
+            if (expected != null && Boundaries.facts(opened) != expected) throw StaleEntry()
             val checked = Os.lstat(Boundaries.checked(file, volumes, allowRoot = false).path)
             if (!OsConstants.S_ISREG(opened.st_mode) || opened.st_ino != checked.st_ino ||
                 opened.st_dev != checked.st_dev) throw SecurityException()

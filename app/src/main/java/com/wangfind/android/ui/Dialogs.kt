@@ -85,7 +85,7 @@ internal fun Panel.Name.initialName(): String {
 internal fun Panel.Name.toAction(raw: String): Action {
     val name = if (kind == Naming.ZIP && !raw.endsWith(".zip", ignoreCase = true)) "$raw.zip" else raw
     return when (kind) {
-        Naming.DIRECTORY, Naming.FILE -> Action.Create(name, directory = kind == Naming.DIRECTORY)
+        Naming.DIRECTORY, Naming.FILE -> Action.Create(name, directory = kind == Naming.DIRECTORY, target = target)
         Naming.RENAME -> Action.Do(Op.RENAME, entries, name)
         Naming.BATCH -> Action.Do(Op.BATCH_RENAME, entries, name)
         Naming.ZIP -> Action.Do(Op.ZIP, entries, name)
@@ -94,7 +94,7 @@ internal fun Panel.Name.toAction(raw: String): Action {
 }
 
 @Composable
-internal fun NameDialog(panel: Panel.Name, close: () -> Unit, dispatch: (Action) -> Unit) {
+internal fun NameDialog(panel: Panel.Name, close: () -> Unit, dispatch: (Action) -> Unit, enabled: Boolean) {
     val current = panel.initialName()
     val protectExt = panel.kind == Naming.ZIP ||
         panel.kind == Naming.RENAME && panel.entries.firstOrNull()?.dir == false
@@ -108,7 +108,7 @@ internal fun NameDialog(panel: Panel.Name, close: () -> Unit, dispatch: (Action)
         else -> raw
     }
     val error = nameError(raw) ?: nameError(finalName)
-    val ready = error == null && (panel.kind != Naming.RENAME || current != raw)
+    val ready = enabled && error == null && (panel.kind != Naming.RENAME || current != raw)
     val deleteExtension = panel.kind == Naming.RENAME && protectExt &&
         current.substringAfterLast('.', "") != raw.substringAfterLast('.', "")
     val focus = remember { FocusRequester() }

@@ -17,11 +17,34 @@ import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CancellationException
+import java.util.concurrent.TimeUnit
 
 data class OpProgress(val files: Long, val bytes: Long, val name: String)
+
+/**
+ * Optional per-queue-ticket counter. A single operation thread owns writes. Sampling
+ * happens outside file operations, never in an arbitrary callback at the erase boundary.
+ * Transfer progress retains its original meaning: only bytes actually written.
+ */
+internal class VerificationProgress(private val transfer: (OpProgress) -> Unit) : (OpProgress) -> Unit {
+    @Volatile var bytesRead = 0L
+        private set
+    @Volatile var reading = false
+        private set
+
+    override fun invoke(progress: OpProgress) = transfer(progress)
+
+    fun read(count: Int) {
+        bytesRead += count
+        if (!reading) reading = true
+    }
+
+    fun endRead() { reading = false }
+}
 
 internal const val TRASH = ".wangfind-trash"
 internal const val WORK = ".wangfind-work-"
@@ -41,6 +64,28 @@ internal fun safeName(name: String): String {
 
 internal fun Path.stat(): BasicFileAttributes =
     Files.readAttributes(this, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+
+/** Unix providers only; coarse or weak attributes cannot justify a one-read purge. */
+internal fun preciseUnixChangeTime(path: Path, singleLink: Boolean = true): FileTime? = try {
+    val attrs = Files.readAttributes(path, "unix:ctime,nlink,ino", NOFOLLOW_LINKS)
+    (attrs["ctime"] as? FileTime)?.takeIf {
+        val links = (attrs["nlink"] as? Number)?.toLong() ?: 0L
+        links > 0L && (!singleLink || links == 1L) &&
+            ((attrs["ino"] as? Number)?.toLong() ?: 0L) > 0L &&
+            it.to(TimeUnit.NANOSECONDS) % 1_000_000L != 0L
+    }
+} catch (_: UnsupportedOperationException) {
+    null
+} catch (_: IllegalArgumentException) {
+    null
+}
+
+/** Optional independent detector for late changes; a later lost/changed sample fails closed. */
+internal fun optionalChangeTime(path: Path): FileTime? = try {
+    preciseUnixChangeTime(path, singleLink = false)
+} catch (_: IOException) {
+    null
+}
 
 internal fun Path.existsWithoutLinks(): Boolean = try {
     stat()
@@ -192,6 +237,13 @@ internal class SafeFiles(
     }
 
     var listener: ((File, BasicFileAttributes) -> Unit)? = null
+    // Only queue operations have a prior directory walk from MediaStore readiness.
+    var sourceTreeCheck: ((String, String) -> Unit)? = null
+
+    // A later selected item can take time to verify. Bind the exact attributes
+    // that the rename transaction or archive plan will continue to rely upon.
+    var groupCheck: ((File, BasicFileAttributes) -> Unit)? = null
+    fun groupAttributes(path: Path) = path.stat().also { groupCheck?.invoke(path.toFile(), it) }
 
     /** A downstream scanner failure must never turn a committed operation into a retry. */
     fun announce(target: Path, expected: BasicFileAttributes? = null) {
@@ -210,6 +262,8 @@ internal class SafeFiles(
         job: OpTask,
         afterPublish: (OwnedTree) -> Unit = {},
         parent: Parent = parentOf(target),
+        verifyInput: () -> Unit = {},
+        beforePublish: () -> Unit = {},
         build: (OwnedTree) -> Unit
     ): File {
         job.check()
@@ -220,9 +274,17 @@ internal class SafeFiles(
         var published = false
         try {
             build(tree)
-            job.check()
-            val verified = tree.verify(job)
+            // Live grant check before the last blocking verified content pass. A
+            // subsequent cancellation is still honoured at the publication boundary.
+            job.commitCheck()
+            val lateStamp = if (tree.root.stat().isRegularFile) optionalChangeTime(tree.root) else null
+            val verified = tree.verify(job, verifyInput = verifyInput)
+            beforePublish()
+            job.commitCheck()
             ensure(check(work, internal = true).stat().fileKey() == key, "临时文件夹已变化")
+            if (lateStamp != null) ensure(lateStamp == preciseUnixChangeTime(
+                check(tree.root, internal = true), singleLink = false), "临时文件已变化，已停止写入")
+            job.check()
             publish(tree.root, target, verified, parent)
             published = true
             afterPublish(tree)
@@ -258,6 +320,20 @@ internal class OpTask(
     private var files = 0L
     private var bytes = 0L
     private var lastProgress = 0L
+    private val verification = progress as? VerificationProgress
+    private var commitAuthorization: () -> Unit = {}
+    internal fun withCommitCheck(validate: () -> Unit) = apply { commitAuthorization = validate }
+
+    /** Re-read live grants at an irreversible boundary, not for every 128 KiB block. */
+    fun commitCheck() {
+        check()
+        commitAuthorization()
+        check()
+    }
+
+    var hashedBytes = 0L
+        private set
+
     fun check() {
         if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException("已取消")
     }
@@ -290,12 +366,20 @@ internal class OpTask(
             out?.write(buffer, 0, n)
             copied += n
             if (out != null) advance(name, n)
+            else if (digest != null) {
+                hashedBytes += n
+                verification?.read(n)
+            }
         }
     }
 
     fun hash(path: Path): ByteArray {
         val digest = MessageDigest.getInstance("SHA-256")
-        path.openInput().use { pump(it, null, "", digest = digest) }
+        try {
+            path.openInput().use { pump(it, null, "", digest = digest) }
+        } finally {
+            verification?.endRead()
+        }
         return digest.digest()
     }
 

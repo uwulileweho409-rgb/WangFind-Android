@@ -156,7 +156,7 @@ internal fun Header(
         if (page == Page.HOME && !state.picking) {
             Tool(Icons.Default.Settings, "设置") { send(Action.Go(Page.SETTINGS)) }
         } else if (page == Page.FILES || page == Page.FAVORITES || page == Page.RECENT) {
-            Tool(Icons.Default.MoreVert, "浏览选项") { show(Panel.View) }
+            Tool(Icons.Default.MoreVert, "浏览选项") { show(Panel.View(state.directoryTarget)) }
         }
     }
 }
@@ -298,7 +298,9 @@ private fun ResultsActions(
         }
     }
     if (state.page == Page.HOME || state.page == Page.SEARCH) {
-        Tool(Icons.Default.MoreVert, if (LocalPendingSearch.current) "显示选项" else "显示与选择") { show(Panel.View) }
+        Tool(Icons.Default.MoreVert, if (LocalPendingSearch.current) "显示选项" else "显示与选择") {
+            show(Panel.View(null))
+        }
     }
     if (showGrid) Tool(
         if (state.grid) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,

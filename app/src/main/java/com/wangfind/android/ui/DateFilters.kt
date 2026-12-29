@@ -16,12 +16,13 @@ import java.time.ZoneId
 
 @Composable
 private fun Choices(
-    title: String,
+    title: String?,
     labels: List<String>,
     chosen: String,
+    icons: Map<String, String> = emptyMap(),
     choose: (String) -> Unit,
 ) {
-    Section(title)
+    title?.let { Section(it) }
     FlowRow(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -29,7 +30,11 @@ private fun Choices(
         (listOf("") + labels).forEach { name ->
             FilterChip(
                 selected = chosen == name, onClick = { choose(name) },
-                label = { Text(name.ifEmpty { "全部" }) },
+                label = {
+                    val icon = icons[name]
+                    if (icon.isNullOrBlank()) Text(displayText(name.ifEmpty { "全部" }))
+                    else SourceChipLabel(name, icon)
+                },
             )
         }
     }
@@ -50,7 +55,14 @@ private fun DatePopup(current: LocalDate, pick: (LocalDate?) -> Unit) {
 }
 
 @Composable
-internal fun DateFilters(initial: Filter, folders: Boolean, apply: (Filter) -> Unit) {
+internal fun DateFilters(initial: Filter, folders: Boolean, apply: (Filter) -> Unit) =
+    DateFilters(initial, folders, emptyList(), null, apply)
+
+@Composable
+internal fun DateFilters(
+    initial: Filter, folders: Boolean, sourceLabels: List<String>,
+    manageSources: (() -> Unit)? = null, apply: (Filter) -> Unit,
+) {
     val zone = ZoneId.systemDefault()
     val today = LocalDate.now(zone)
     var period by remember { mutableStateOf(initial.label) }
@@ -84,8 +96,28 @@ internal fun DateFilters(initial: Filter, folders: Boolean, apply: (Filter) -> U
         Hint("仅看过去 10 分钟内新增的文件")
     }
     Choices("文件类型", if (folders) listOf("文件夹") + kinds else kinds, kind) { kind = it }
-    Choices("来源", sources, source) { source = it }
-    Hint("来源依据系统记录或目录推测，无法判断时显示为未知。")
+    Section("来源")
+    if (manageSources != null) {
+        TextButton(
+            onClick = manageSources, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                .heightIn(min = 48.dp),
+        ) { Text("管理应用来源") }
+    }
+    val available = sourceFilterLabels(sourceLabels, source)
+    var sourceQuery by remember { mutableStateOf("") }
+    if (available.size > 32) {
+        OutlinedTextField(
+            value = sourceQuery, onValueChange = { sourceQuery = it },
+            label = { Text("搜索来源名称") }, singleLine = true,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        )
+    }
+    val matched = available.filter { it.contains(sourceQuery.trim(), ignoreCase = true) }
+    val shown = (matched.take(32) + listOf(source).filter(String::isNotBlank)).distinct()
+    Choices(null, shown, source, sourceFilterIcons()) { source = it }
+    if (matched.size > 32) Hint("显示前 32 个来源；输入名称可搜索其余来源。")
+    if (matched.isEmpty() && sourceQuery.isNotBlank()) Hint("没有匹配的来源。")
+    Hint("系统登记的写入应用优先；缺少记录时目录仅作为推测。若此前有可靠来源且当前无法核实，将保留原来源。")
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),

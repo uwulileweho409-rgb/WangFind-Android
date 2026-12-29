@@ -4,6 +4,7 @@ import android.content.Context
 import com.wangfind.android.model.ThemeMode
 import com.wangfind.android.model.ListDensity
 import org.json.JSONArray
+import org.json.JSONException
 
 /** Small UI preferences. Do not persist clipboard, user intents or in-flight delete commands. */
 class UserOptions(context: Context) {
@@ -50,10 +51,20 @@ class UserOptions(context: Context) {
         check(change.commit())
     }
 
+    /** A checkpoint is only published after a complete, authorized source metadata pass. */
+    internal fun appliedSourceRegistry(root: String): String? = prefs.getString("sourceRegistry/$root", null)
+    internal fun invalidateAppliedSourceRegistry(root: String) {
+        check(prefs.edit().remove("sourceRegistry/$root").commit())
+    }
+    internal fun recordAppliedSourceRegistry(root: String, stamp: String) {
+        check(prefs.edit().putString("sourceRegistry/$root", stamp).commit())
+    }
+
     var tabs: List<String>
         get() = list("tabs")
         set(value) = save("tabs", value.take(12), distinct = false)
 
+    @Synchronized
     private fun save(key: String, values: List<String>, distinct: Boolean = true) {
         prefs.edit().putString(key, JSONArray(if (distinct) values.distinct() else values).toString()).apply()
     }
@@ -65,6 +76,29 @@ class UserOptions(context: Context) {
         emptyList()
     }
 
+    /** Provider generation is only advanced by the single writer after commit. */
+    internal fun mediaCursor(root: String): MediaCursor? = try {
+        val raw = prefs.getString("mediaGeneration/$root", null)
+        if (raw == null) null else JSONArray(raw).let {
+            if (it.length() != 4) null else MediaCursor(it.getString(0), it.getLong(1),
+                it.getLong(2), it.getLong(3)).takeIf(MediaCursor::valid)
+        }
+    } catch (_: JSONException) {
+        null
+    } catch (_: RuntimeException) {
+        null
+    }
+
+    internal fun recordMediaCursor(root: String, cursor: MediaCursor) {
+        require(cursor.valid())
+        val raw = JSONArray().put(cursor.version).put(cursor.completed).put(cursor.through).put(cursor.afterId)
+        check(prefs.edit().putString("mediaGeneration/$root", raw.toString()).commit())
+    }
+
+    internal fun clearMediaCursor(root: String) {
+        check(prefs.edit().remove("mediaGeneration/$root").commit())
+    }
+
     fun lastChange(root: String): Long = prefs.getLong("media/$root", 0)
     fun markChange(root: String, now: Long) {
         prefs.edit().putLong("media/$root", now).apply()
@@ -74,10 +108,33 @@ class UserOptions(context: Context) {
         prefs.edit().putBoolean("baseline/$root", value).apply()
     }
 
-    fun moved(old: String, new: String) {
-        fun replace(paths: List<String>) = paths.map { if (Boundaries.within(it, old)) new + it.removePrefix(old) else it }
-        favorites = replace(favorites)
-        recent = replace(recent)
-        tabs = replace(tabs)
+    fun moved(old: String, new: String) = moved(mapOf(old to new))
+
+    /** Reflect one committed rename batch in one preferences edit, before cancellable index work. */
+    @Synchronized
+    fun moved(locations: Map<String, String>) {
+        if (locations.isEmpty()) return
+        fun replace(path: String): String {
+            // Match a whole path component, preferring the closest ancestor. Never
+            // feed a replacement back into the map or scan the entire batch per path.
+            var prefix = path
+            while (true) {
+                locations[prefix]?.let { return it + path.substring(prefix.length) }
+                val slash = prefix.lastIndexOf('/')
+                if (slash <= 0) return path
+                prefix = prefix.substring(0, slash)
+            }
+        }
+        val edit = prefs.edit()
+        fun remap(key: String, limit: Int = Int.MAX_VALUE, distinct: Boolean = true) {
+            val saved = list(key)
+            val next = saved.take(limit).map(::replace)
+            val paths = if (distinct) next.distinct() else next
+            if (paths != saved) edit.putString(key, JSONArray(paths).toString())
+        }
+        remap("favorites")
+        remap("recent", 80)
+        remap("tabs", 12, distinct = false)
+        edit.apply()
     }
 }

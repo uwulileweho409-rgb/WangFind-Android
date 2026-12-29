@@ -3,11 +3,14 @@ package com.wangfind.android.index
 import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import android.os.CancellationSignal
 import com.wangfind.android.model.Entry
 import com.wangfind.android.model.MatchHints
 import com.wangfind.android.model.Sort
 import com.wangfind.android.storage.FileFacts
+import com.wangfind.android.storage.SourceRule
+import com.wangfind.android.storage.SourceRules
 import java.io.Closeable
 import java.util.PriorityQueue
 import kotlinx.coroutines.CancellationException
@@ -18,6 +21,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class IndexStats(val count: Long, val bytes: Long, val kinds: Map<String, Long>)
 data class FolderSize(val path: String, val bytes: Long, val count: Long)
@@ -75,6 +79,11 @@ class FileIndex internal constructor(
     private val database = IndexDatabase(app, dbName)
     private val pinyin by lazy { Pinyin(app.assets.open("pinyin.txt").bufferedReader()) }
     private val writes = Mutex()
+    // Directory browsing can decorate native rows with metadata only when the
+    // normal index owner has already opened a usable database. Never initiate
+    // open, recovery, or migration for this optional lookup.
+    @Volatile private var openedIndex: SQLiteDatabase? = null
+    @Volatile private var closed = false
     // The process owns one writer. Unknown until the first eligible sparse page.
     // A corruption recovery can reopen the same helper without closing FileIndex.
     // Do not apply an old database's total or deltas to the replacement.
@@ -103,11 +112,19 @@ class FileIndex internal constructor(
         return result
     }
 
-    internal fun hasWaitingChild(directory: String): Boolean {
+    /** A reusable listing covers only this level. Mutations must still veto on the whole subtree. */
+    internal fun hasPendingDirectChild(directory: String): Boolean {
+        require(isCleanPath(directory))
+        return database.readableDatabase.rawQuery(
+            "SELECT 1 FROM files WHERE parent=? AND pending<>0 LIMIT 1", arrayOf(directory)
+        ).use { it.moveToFirst() }
+    }
+
+    internal fun hasWaitingChild(directory: String, signal: CancellationSignal? = null): Boolean {
         require(isCleanPath(directory))
         // Slash and '0' are consecutive code points under SQLite BINARY ordering.
         val sql = "SELECT 1 FROM files WHERE path>=? AND path<? AND pending<>0 LIMIT 1"
-        return database.readableDatabase.rawQuery(sql, arrayOf("$directory/", "${directory}0")).use {
+        return database.readableDatabase.rawQuery(sql, arrayOf("$directory/", "${directory}0"), signal).use {
             it.moveToFirst()
         }
     }
@@ -127,13 +144,16 @@ class FileIndex internal constructor(
     private suspend fun <T> read(
         block: (SQLiteDatabase, Grants, CancellationSignal) -> T
     ): T = queries.read { access, signal ->
-        block(database.readableDatabase, access, signal)
+        val db = database.readableDatabase
+        if (!closed) openedIndex = db
+        block(db, access, signal)
     }
 
     private suspend fun <T> write(block: IndexWriter.() -> T): T = withContext(Dispatchers.IO) {
         writes.withLock {
             val access = grants
             val db = database.writableDatabase
+            if (!closed) openedIndex = db
             val job = currentCoroutineContext().job
             val writer = IndexWriter(db, access, database.fts, job) { pinyin }
             db.beginTransactionNonExclusive()
@@ -202,11 +222,14 @@ class FileIndex internal constructor(
     suspend fun upsert(batch: Long, entries: List<Entry>) = upsertObserved(batch, entries, emptyMap())
 
     internal suspend fun upsertObserved(
-        batch: Long, entries: List<Entry>, evidence: Map<String, LifecycleEvidence>
+        batch: Long, entries: List<Entry>, evidence: Map<String, LifecycleEvidence>,
+        registryReady: Boolean = SourceRules.registryReadable(),
+        sourceRules: List<SourceRule> = SourceRules.snapshot(),
+        appLabels: Map<String, String> = FileFacts.visibleAppLabelsSnapshot()
     ) {
         for (start in entries.indices step 256) {
             val chunk = entries.subList(start, minOf(entries.size, start + 256))
-            write { save(batch, chunk, evidence) }
+            write { save(batch, chunk, evidence, registryReady, sourceRules, appLabels) }
         }
     }
 
@@ -225,16 +248,94 @@ class FileIndex internal constructor(
 
     /** These are index notifications, never filesystem operations. */
     suspend fun relocate(oldPath: String, newPath: String, newRoot: String) =
-        write { moved(oldPath, newPath, newRoot) }
+        write { moved(oldPath, newPath, newRoot); Unit }
+
+    internal suspend fun relocateCommitted(entry: Entry, newPath: String, newRoot: String): Boolean =
+        write { moved(entry.path, newPath, newRoot, entry) }
 
     suspend fun forget(path: String) = write { removed(path) }
+
+    /**
+     * Notify the index of an already committed physical operation. An old UI
+     * selection is not a license to erase a same-path replacement. Unknown
+     * identity or a changed row must be reconciled by authorized enumeration.
+     * The caller supplies POSITIVE authorized absence (not exists()==false).
+     * It runs after obtaining the writer permit, immediately before deletion;
+     * no newer scan can have committed a replacement in this transaction.
+     * The callback must not query the index. Reconcile the real parent anyway.
+     * Directory descendants are intentionally left to reconciliation.
+     */
+    internal suspend fun forgetCommitted(entry: Entry, stillAbsent: () -> Boolean): Boolean =
+        write { removedIfUnchanged(entry, stillAbsent) }
+
+    /** Only for a completed parent scan. Never erase the occupant at the exact path. */
+    internal suspend fun forgetDescendants(path: String, root: String, stillReplacedOrMissing: () -> Boolean) =
+        write { removeDescendants(path, root, stillReplacedOrMissing) }
+
     suspend fun reset(root: String) = write { resetVolume(root) }
 
     suspend fun lookup(paths: List<String>): Map<String, Entry> = read { db, access, signal ->
         db.lookupPaths(paths, access, signal)
     }
 
+    /** Optional metadata only: never initialize/rebuild the index for a native listing. */
+    internal suspend fun lookupForBrowse(
+        paths: List<String>, budgetMillis: Long = 25
+    ): Map<String, Entry> {
+        currentCoroutineContext().ensureActive()
+        val db = openedIndex?.takeIf { it.isOpen } ?: return emptyMap()
+        if (closed || paths.isEmpty() || writes.isLocked || grants.roots.isEmpty()) return emptyMap()
+        // This budget covers IO dispatch, SQLite connection contention and query
+        // execution. QueryAccess links coroutine cancellation to native SQLite.
+        // withTimeoutOrNull only handles this budget, never parent cancellation.
+        return withTimeoutOrNull(budgetMillis) {
+            queries.read { access, signal ->
+                if (closed || openedIndex !== db || !db.isOpen || writes.isLocked) return@read emptyMap()
+                try {
+                    val rows = db.lookupPaths(paths, access, signal)
+                    if (closed || openedIndex !== db || !db.isOpen) emptyMap() else rows
+                } catch (_: SQLiteException) {
+                    signal.throwIfCanceled()
+                    emptyMap()
+                } catch (_: IllegalStateException) {
+                    // The owning helper may close or replace this handle concurrently.
+                    signal.throwIfCanceled()
+                    emptyMap()
+                }
+            }
+        } ?: emptyMap()
+    }
+
     suspend fun get(path: String): Entry? = lookup(listOf(path))[path]
+
+    /** Filter options include only ready, visible files from authorized volumes. */
+    internal suspend fun sourceLabels(): List<String> = read { db, access, signal ->
+        if (access.roots.isEmpty()) return@read emptyList()
+        db.rawQuery(
+            "SELECT DISTINCT source FROM files WHERE ${access.sql} AND dir=0 AND pending=0 AND hidden=0 " +
+                "AND source<>'' LIMIT 256",
+            access.roots.toTypedArray(), signal
+        ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+            .sortedWith(compareBy<String>({ fold(it) }, { it }))
+    }
+
+    /** Metadata-only pass; leave identities, timestamps, visibility, pending flags, history and FTS unchanged. */
+    internal suspend fun reclassifySources(
+        root: String, rules: List<SourceRule>, appLabels: Map<String, String>, stillGranted: () -> Boolean
+    ): Long {
+        require(root in grants.roots)
+        var after = 0L
+        var changed = 0L
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (!stillGranted()) throw SecurityException()
+            val page = write { reclassifySourcePage(root, after, rules, appLabels, stillGranted) }
+            if (page.first == after) break
+            after = page.first
+            changed += page.second
+        }
+        return changed
+    }
 
     suspend fun search(
         query: String,
@@ -312,7 +413,10 @@ class FileIndex internal constructor(
                     "files INDEXED BY by_size")
             }
             val orderIndex = sort.orderIndex
-            if (orderIndex != null && useFts && needed <= MAX_PREFIX) {
+            // by_ext is ordered by event time. For dense extension searches by
+            // name it can otherwise sort every match just to return 72 rows.
+            val nameExtension = sort == Sort.NAME && plan.hints.any { it.field == MatchField.EXTENSION }
+            if (orderIndex != null && (useFts || nameExtension) && needed <= MAX_PREFIX) {
                 // A complete page in a prefix of this exact total order is necessarily
                 // the same page as in the whole set. A short page proves nothing.
                 val window = (needed * 6L).coerceIn(512L, MAX_PREFIX.toLong())
@@ -321,7 +425,17 @@ class FileIndex internal constructor(
                     sort.sql, pageSize, offset, signal, sort.orderedPrefix()
                 )
                 if (hits.size == pageSize) return@read hits
-                if (!inbox && sort == Sort.NEWEST && offset == 0 && pageSize == RankedSearch.PAGE &&
+                if (hits.isEmpty() && plan.numericGrams && plan.clauses.size == 1 &&
+                    !inbox && sort == Sort.NEWEST && offset == 0 && from == 0L &&
+                    until == Long.MAX_VALUE && kind.isBlank() && source.isBlank()) {
+                    // No hit in the ordered head. For a sparse serial, walking
+                    // by_event can cost a table seek per row. Read metadata in
+                    // table order, retaining the exact filter and bounded SQL sort.
+                    // The prefix only chooses the access path, never membership.
+                    signal.throwIfCanceled()
+                    return@read db.rows(verify, args, sort.sql, pageSize, 0, signal, "files NOT INDEXED")
+                }
+                if (!inbox && !plan.numericGrams && sort == Sort.NEWEST && offset == 0 && pageSize == RankedSearch.PAGE &&
                     RankedSearch.likelyFull(hits) && db.canRank(signal)) {
                     // Reapply every predicate to one candidate snapshot. A concurrent writer
                     // may have changed the rows since the prefix, so do not merge the pages.
@@ -341,17 +455,20 @@ class FileIndex internal constructor(
             }
         }
         signal.throwIfCanceled()
-        val where = if (useFts) {
-            args.add(plan.match)
-            "$verify AND id IN (SELECT docid FROM grams WHERE grams MATCH ?)"
-        } else verify
+        // A complete ordered prefix above is conclusive because it checks files
+        // directly. Even a full MATCH page can omit an earlier stale digit posting,
+        // shifting the next offset. Use the same exact predicate at every offset
+        // for these queries, without first materialising a redundant MATCH page.
+        val match = useFts && !plan.numericGrams
+        val where = if (match) "$verify AND id IN (SELECT docid FROM grams WHERE grams MATCH ?)" else verify
+        val bindings = if (match) args + plan.match else args
         // A first scan can contain future mtimes or newer MediaStore dates than a
         // newly discovered document. Group before LIMIT on the default Home feed only.
         val home = inbox && sort == Sort.NEWEST && query.isEmpty() && from == 0L &&
             until == Long.MAX_VALUE && kind.isBlank() && source.isBlank()
         val order = if (home) "baseline ASC,${sort.sql}" else sort.sql
-        if (plan.pendingOnly) db.pendingPage(where, args, order, limit, offset, signal)
-        else db.rows(where, args, order, limit, offset, signal)
+        if (plan.pendingOnly) db.pendingPage(where, bindings, order, limit, offset, signal)
+        else db.rows(where, bindings, order, limit, offset, signal)
     }
 
     /**
@@ -516,8 +633,10 @@ class FileIndex internal constructor(
     }
 
     override fun close() {
+        closed = true
         queries.replace(emptyList(), force = true)
         rankedRows = null
+        openedIndex = null
         database.close()
     }
 

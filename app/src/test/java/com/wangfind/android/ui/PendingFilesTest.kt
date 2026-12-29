@@ -45,16 +45,18 @@ class PendingFilesTest {
         val blocked = listOf(
             listOf(item, other), listOf(ready.copy(identity = "changed"), other),
             listOf(ready.copy(size = 500), other), listOf(ready.copy(modified = 230), other),
-            listOf(ready.copy(root = "/new"), other), listOf(ready),
+            listOf(ready.copy(root = "/new"), other), listOf(other.copy(identity = "different")),
         )
         for (panel in listOf(Panel.Menu(list), Panel.Remove(list, false), Panel.Name(Naming.ZIP, list))) {
-            assertFalse(panel.hasChangedTargets(list))
-            assertFalse(panel.hasChangedTargets(list.reversed()))
-            assertFalse(panel.hasChangedTargets(listOf(ready.copy(confirmed = 25), other)))
-            for (changed in blocked) assertTrue(panel.hasChangedTargets(changed))
+            assertNull(panel.targetConflict(list))
+            assertNull(panel.targetConflict(list.reversed()))
+            // The other member may be on the next page. The command still holds both.
+            assertNull(panel.targetConflict(listOf(ready)))
+            assertNull(panel.targetConflict(listOf(ready.copy(confirmed = 25), other)))
+            for (changed in blocked) assertNotNull(panel.targetConflict(changed))
         }
-        assertTrue(Panel.Details(item).hasChangedTargets(list))
-        assertFalse(Panel.Name(Naming.FILE).hasChangedTargets(emptyList()))
-        assertFalse(Panel.View.hasChangedTargets(emptyList()))
+        assertNotNull(Panel.Details(item).targetConflict(list))
+        assertNull(Panel.Name(Naming.FILE).targetConflict(emptyList()))
+        assertNull(Panel.View(null).targetConflict(emptyList()))
     }
 }

@@ -8,6 +8,7 @@ import android.os.OperationCanceledException
 import android.provider.MediaStore
 import com.wangfind.android.index.FileIndex
 import com.wangfind.android.model.Entry
+import com.wangfind.android.ops.TreeInventory
 import java.io.File
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -16,6 +17,7 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import java.util.concurrent.CancellationException
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
  * A negative capability. Absence of an index record never grants the caller access.
@@ -27,10 +29,30 @@ internal class FileReadiness(
 ) {
     constructor(index: FileIndex, query: MediaQuery) : this(index, Boundaries::stat, query)
 
-    fun requireReady(file: File, roots: List<Volume>, directory: Boolean = false) {
-        if (directory) {
-            if (index.hasWaitingChild(file.path)) throw StaleEntry()
-        } else if (file.path in blocked(listOf(file), roots)) throw StaleEntry()
+    // The queue runs on IO. Cancellation must reach the provider while query() is
+    // still blocked, before the job can finish or the next file can be inspected.
+    suspend fun requireReadyForOperation(
+        file: File, roots: List<Volume>, directory: Boolean, cancelled: () -> Boolean
+    ) = suspendCancellableCoroutine<String?> { continuation ->
+        val signal = CancellationSignal()
+        continuation.invokeOnCancellation { signal.cancel() }
+        if (continuation.isActive) continuation.resumeWith(runCatching {
+            if (directory) requireTreeReady(file, roots, signal, cancelled)
+            else {
+                requireReady(file, roots, signal = signal)
+                null
+            }
+        })
+    }
+
+    fun requireReady(
+        file: File, roots: List<Volume>, directory: Boolean = false, signal: CancellationSignal? = null
+    ) {
+        signal?.throwIfCanceled()
+        val held = if (directory) index.hasWaitingChild(file.path, signal)
+            else file.path in blocked(listOf(file), roots, signal)
+        signal?.throwIfCanceled()
+        if (held) throw StaleEntry(NOT_READY)
     }
 
     /**
@@ -38,18 +60,24 @@ internal class FileReadiness(
      * including hidden folders, without following links or reading any file bytes. Never retain
      * an unbounded list, and stop on ambiguous or unreadable subtrees instead of skipping them.
      */
-    fun requireTreeReady(directory: File, roots: List<Volume>, cancelled: () -> Boolean = { false }) {
+    fun requireTreeReady(
+        directory: File, roots: List<Volume>, signal: CancellationSignal? = null, cancelled: () -> Boolean = { false }
+    ): String {
         fun checkActive() {
+            signal?.throwIfCanceled()
             if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException()
         }
         checkActive()
         val start = Boundaries.checked(directory, roots, allowRoot = false).toPath()
         val volume = roots.singleOrNull { Boundaries.within(directory.path, it.root) } ?: throw SecurityException()
-        requireReady(directory, roots, directory = true)
+        requireReady(directory, roots, directory = true, signal = signal)
+        // Reuse this walk. A provider can reply after the child it inspected
+        // disappeared, or after a partial download was added below a subfolder.
+        val checked = TreeInventory(start)
         val batch = ArrayList<File>(BATCH_SIZE)
         fun flush() {
             checkActive()
-            if (batch.isNotEmpty() && blocked(batch, roots).isNotEmpty()) throw StaleEntry()
+            if (batch.isNotEmpty() && blocked(batch, roots, signal).isNotEmpty()) throw StaleEntry(NOT_READY)
             batch.clear()
             checkActive()
         }
@@ -58,6 +86,7 @@ internal class FileReadiness(
                 checkActive()
                 if (!attrs.isDirectory || Boundaries.skipChild(volume, dir.toFile())) throw SecurityException()
                 Boundaries.checked(dir.toFile(), roots, allowRoot = false)
+                checked.add(dir, attrs)
                 return FileVisitResult.CONTINUE
             }
 
@@ -67,13 +96,15 @@ internal class FileReadiness(
                 if (file == start || !attrs.isRegularFile || Boundaries.skipChild(volume, child)) {
                     throw SecurityException()
                 }
-                if (FileFacts.temporary(child.name)) throw StaleEntry()
+                if (FileFacts.temporary(child.name)) throw StaleEntry(NOT_READY)
+                checked.add(file, attrs)
                 batch.add(child)
                 if (batch.size == BATCH_SIZE) flush()
                 return FileVisitResult.CONTINUE
             }
         })
         flush()
+        return checked.finish()
     }
 
     /** Only for previously checked file paths. Safe on cold provider startup, independent of UI roots. */
@@ -173,5 +204,6 @@ internal class FileReadiness(
 
     private companion object {
         const val BATCH_SIZE = 96
+        const val NOT_READY = "文件仍在写入或尚未就绪，请完成后再试"
     }
 }

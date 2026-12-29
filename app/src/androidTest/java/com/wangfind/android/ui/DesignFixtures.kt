@@ -11,9 +11,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.Density
@@ -60,8 +62,11 @@ internal fun captureOption(key: String): String? =
 /** Draw only the synthetic activity window in an explicitly opted-in native Robolectric run.
  * On a device, the Compose test framework obtains the actual pixels via captureToImage.
  */
-private fun ComposeContentTestRule.hostBitmap(tag: String): Bitmap {
-    val rect = onNodeWithTag(tag).fetchSemanticsNode().boundsInWindow
+internal fun ComposeContentTestRule.pixelsOf(node: SemanticsNodeInteraction) =
+    if (hostOutput == null) node.captureToImage() else hostBitmap(node).asImageBitmap()
+
+private fun ComposeContentTestRule.hostBitmap(node: SemanticsNodeInteraction): Bitmap {
+    val rect = node.fetchSemanticsNode().boundsInWindow
     return runOnUiThread {
         val activity = ActivityLifecycleMonitorRegistry.getInstance()
             .getActivitiesInStage(Stage.RESUMED).single()
@@ -83,8 +88,7 @@ internal fun ComposeContentTestRule.saveViewport(label: String, tag: String = "w
     waitForIdle()
     check(label.matches(Regex("[a-z0-9-]+")))
     val host = hostOutput
-    val bitmap = if (host == null) onNodeWithTag(tag).captureToImage().asAndroidBitmap()
-        else hostBitmap(tag)
+    val bitmap = pixelsOf(onNodeWithTag(tag)).asAndroidBitmap()
     val output = if (host == null) {
         File(InstrumentationRegistry.getInstrumentation().targetContext.filesDir, "screens")
     } else File(host)

@@ -19,17 +19,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
+import com.wangfind.android.WangFind
 import com.wangfind.android.model.ThemeMode
 import com.wangfind.android.ops.ArchiveRuleException
 import com.wangfind.android.ops.FileOps
+import com.wangfind.android.preview.PreviewTarget
 import com.wangfind.android.preview.watchPreviewAccess
 import com.wangfind.android.storage.Boundaries
+import com.wangfind.android.storage.StaleEntry
 import com.wangfind.android.storage.UserOptions
-import com.wangfind.android.storage.Volumes
 import com.wangfind.android.ui.SpacingTokens
 import com.wangfind.android.ui.WangFindTheme
 import java.io.File
-import java.io.IOException
 import java.util.zip.ZipException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -60,16 +61,16 @@ class ArchiveActivity : ComponentActivity() {
         val bars = if (dark) SystemBarStyle.dark(Color.TRANSPARENT)
             else SystemBarStyle.light(Color.TRANSPARENT, Color.BLACK)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
-        val path = intent.getStringExtra("path").orEmpty()
+        val target = PreviewTarget.from(intent)
         val initial = intent.getStringExtra("query").orEmpty().take(256)
         setContent {
             WangFindTheme(mode, density) {
                 Surface(Modifier.fillMaxSize()) {
-                    ArchiveRoute(path, initial, pageActive, revision, retry = { revision++ }, exit = { finish() })
+                    ArchiveRoute(target, initial, pageActive, revision, retry = { revision++ }, exit = { finish() })
                 }
             }
         }
-        watchPreviewAccess { allowed ->
+        watchPreviewAccess(target) { allowed ->
             if (allowed) revision++
             pageActive = allowed
         }
@@ -84,29 +85,30 @@ internal sealed interface ArchiveLoad {
 
 private val readLock = Mutex()
 
-private suspend fun loadArchive(context: Context, path: String): ArchiveLoad = withContext(Dispatchers.IO) {
+private suspend fun loadArchive(context: Context, target: PreviewTarget?): ArchiveLoad = withContext(Dispatchers.IO) {
     val scope = currentCoroutineContext()
     try {
         readLock.withLock {
-            val volumes = Volumes.list(context)
-            if (volumes.isEmpty()) throw SecurityException()
+            if (target == null) throw StaleEntry()
+            val app = context.applicationContext as WangFind
+            val volumes = target.volumes(app)
             val ops = FileOps(volumes.map { it.dir }, File(context.filesDir, "operations"),
                 cancelled = { !scope.isActive })
-            val file = ops.checked(Boundaries.checked(File(path), volumes, allowRoot = false))
-            (context.applicationContext as com.wangfind.android.WangFind).readiness.requireReady(file, volumes)
-            val before = Boundaries.stat(file)
-            if (before == null || before.directory) throw IOException()
+            val file = ops.checked(Boundaries.checked(File(target.path), volumes, allowRoot = false))
+            app.readiness.requireReady(file, volumes)
+            target.check(app, file)
             val entries = ops.listArchive(file, limit = 50_000)
             val catalog = ArchiveCatalog.build(entries) { scope.ensureActive() }
             scope.ensureActive()
-            if (!Volumes.granted(context)) throw SecurityException()
-            if (before != Boundaries.stat(ops.checked(file))) throw IOException()
-            ArchiveLoad.Ready(catalog, before.bytes)
+            target.check(app, Boundaries.checked(ops.checked(file), target.volumes(app), allowRoot = false))
+            ArchiveLoad.Ready(catalog, target.facts.bytes)
         }
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: SecurityException) {
         ArchiveLoad.Failure("存储权限已变化，请返回望寻重新授权。")
+    } catch (_: StaleEntry) {
+        ArchiveLoad.Failure("文件已变化或暂不可用，请返回后重新选择。")
     } catch (rule: ArchiveRuleException) {
         ArchiveLoad.Failure(rule.message ?: "压缩包超出安全读取限制。")
     } catch (_: ZipException) {
@@ -121,19 +123,19 @@ private suspend fun loadArchive(context: Context, path: String): ArchiveLoad = w
 
 @Composable
 private fun ArchiveRoute(
-    path: String, initial: String, pageActive: Boolean, revision: Int, retry: () -> Unit, exit: () -> Unit
+    target: PreviewTarget?, initial: String, pageActive: Boolean, revision: Int, retry: () -> Unit, exit: () -> Unit
 ) {
     val context = LocalContext.current.applicationContext
     val position = rememberArchivePosition(initial)
     val result = if (pageActive) {
         key(revision) {
-            var data by remember(path, revision) { mutableStateOf<ArchiveLoad>(ArchiveLoad.Reading) }
-            LaunchedEffect(path, revision) { data = loadArchive(context, path) }
+            var data by remember(target, revision) { mutableStateOf<ArchiveLoad>(ArchiveLoad.Reading) }
+            LaunchedEffect(target, revision) { data = loadArchive(context, target) }
             data
         }
     } else ArchiveLoad.Reading
     when (result) {
-        is ArchiveLoad.Ready -> ArchiveBrowser(result, File(path).name, position, retry, exit)
+        is ArchiveLoad.Ready -> ArchiveBrowser(result, File(requireNotNull(target).path).name, position, retry, exit)
         else -> Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
             IconButton(onClick = exit) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
             Column(

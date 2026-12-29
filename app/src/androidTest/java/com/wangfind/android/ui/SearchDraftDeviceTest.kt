@@ -231,8 +231,8 @@ class SearchDraftDeviceTest {
         val file = Entry("/synthetic/毕业.pdf", "毕业.pdf", root = "/synthetic")
         compose.runOnIdle {
             visible.value = first.copy(
-                items = listOf(file), loading = false, job = Progress("移动资料", fraction = .5f),
-                scan = Progress("正在建立索引", fraction = .5f), retry = true,
+                items = listOf(file), loading = false, job = Progress("移动资料", fraction = .5f, ticketId = 42L),
+                scan = Progress("正在建立索引", fraction = .5f), retryTicketId = 41L,
             )
         }
         checkField("")

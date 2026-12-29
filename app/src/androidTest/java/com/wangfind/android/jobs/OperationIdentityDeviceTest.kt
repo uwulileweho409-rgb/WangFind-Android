@@ -12,6 +12,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -63,6 +64,9 @@ class OperationIdentityDeviceTest {
     private fun pair(name: String, payload: String): Path {
         val path = claim(Files.createFile(root.resolve("picked.txt")))
         path.toFile().writeText(payload)
+        val time = FileTime.fromMillis(1_704_067_200_000L)
+        Files.setLastModifiedTime(path, time)
+        assertEquals(time, Files.getLastModifiedTime(path))
         val alias = claim(Files.createLink(root.resolve(name), path))
         assertEquals(key(alias), key(path))
         return path
@@ -100,6 +104,11 @@ class OperationIdentityDeviceTest {
         val guard = MutationScope.capture(Command.Files(Op.TRASH, listOf(selected)), roots)
         val replacement = pair("second-link", "xyz")
         Files.setLastModifiedTime(replacement, Files.getLastModifiedTime(saved))
+        val live = requireNotNull(Boundaries.stat(replacement.toFile()))
+        assertEquals("", live.identity)
+        assertEquals(before.bytes, live.bytes)
+        assertEquals(before.modified, live.modified)
+        assertNotEquals(key(saved), key(replacement))
         assertThrows(StaleEntry::class.java) { guard.verifySource(selected, roots) }
         assertEquals("abc", saved.toFile().readText())
         assertEquals("xyz", replacement.toFile().readText())

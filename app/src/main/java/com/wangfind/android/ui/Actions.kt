@@ -104,7 +104,9 @@ internal fun ItemMenu(
     if (item != null) {
         Option(Icons.Default.Info, "属性") { show(Panel.Details(item)) }
         if (state.selected.isEmpty() && !item.pending) {
-            Option(Icons.Default.CheckCircleOutline, "多选") { send(Action.Select(setOf(item.path))) }
+            Option(Icons.Default.CheckCircleOutline, "多选") {
+                send(Action.Select(setOf(item.path), item.takeIf { it.identity.isNotBlank() }))
+            }
         }
     }
     if (trash || entries.any { it.pending }) return

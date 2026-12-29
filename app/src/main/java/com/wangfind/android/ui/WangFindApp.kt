@@ -15,7 +15,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.wangfind.android.chosenRows
 import com.wangfind.android.model.Action
+import com.wangfind.android.model.DirectoryTarget
 import com.wangfind.android.model.Entry
 import com.wangfind.android.model.Filter
 import com.wangfind.android.model.Op
@@ -36,7 +38,7 @@ fun WangFindApp(state: UiState, onAction: (Action) -> Unit) {
     val display = search?.display(model) ?: model
     val screen = if (pending && display.selected.isNotEmpty()) display.copy(selected = emptySet()) else display
     CompositionLocalProvider(LocalPendingSearch provides pending) {
-        WangFindWindow(screen, search) { action ->
+        WangFindWindow(screen) { action ->
             if (action !is Action.Do || action.allowedForPending(model)) {
                 if (action is Action.Search) editor?.edit(action.query)
                 if (search == null) onAction(action) else search.route(model, action, onAction)
@@ -46,7 +48,20 @@ fun WangFindApp(state: UiState, onAction: (Action) -> Unit) {
 }
 
 @Composable
-private fun WangFindWindow(state: UiState, search: SearchFrame?, onAction: (Action) -> Unit) {
+internal fun TargetChangeFeedback(
+    previous: DirectoryTarget?, current: DirectoryTarget?, session: Long, modifier: Modifier = Modifier
+) {
+    // Keep the notice after the old dialog is disposed, only for the replacement we observed.
+    if (current == null) return
+    val feedback = remember(session, current) {
+        if (previous?.path == current.path && previous != current) SnackbarHostState() else null
+    } ?: return
+    LaunchedEffect(feedback) { feedback.showSnackbar("目标文件夹已变化，请重新确认") }
+    SnackbarHost(feedback, modifier)
+}
+
+@Composable
+private fun WangFindWindow(state: UiState, onAction: (Action) -> Unit) {
     WangFindTheme(state.theme, state.density) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
             BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
@@ -58,7 +73,8 @@ private fun WangFindWindow(state: UiState, search: SearchFrame?, onAction: (Acti
                     val pinnedTools = state.page == Page.FILES && maxHeight >= 460.dp
                     val shortLandscape = wide && maxHeight < 460.dp
                     val pinnedSearch = state.page == Page.SEARCH && !compact
-                    var starting by remember(state.page, state.path, state.picking) { mutableStateOf(false) }
+                    val visibleFolder = state.path.takeIf { state.page == Page.FILES }
+                    var starting by remember(state.page, visibleFolder, state.picking) { mutableStateOf(false) }
                     val choosing = state.selected.isNotEmpty() || starting
                     val startSelection = { starting = true }
                     BackHandler(enabled = starting && !state.selecting) { starting = false }
@@ -67,13 +83,25 @@ private fun WangFindWindow(state: UiState, search: SearchFrame?, onAction: (Acti
                     }
                     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
                     val nav = state.page.isMain() && !choosing && !ime && !state.selecting
-                    var panel by remember(state.page, state.path, state.picking, search) { mutableStateOf<Panel?>(null) }
+                    // Sorting, paging and scanner progress leave captured targets intact.
+                    var panel by remember(state.accessSession, state.page, visibleFolder, state.picking,
+                        state.query, state.filter, state.showHidden) { mutableStateOf<Panel?>(null) }
                     val obsolete = when (val current = panel) {
                         is Panel.Move -> !current.currentFor(state)
-                        is Panel.Name, Panel.New -> state.page == Page.FILES && !state.directoryAvailable
+                        is Panel.Name -> current.entries.isEmpty() &&
+                            (!state.directoryInScope || current.target == null || current.target != state.directoryTarget)
+                        is Panel.New -> !state.directoryInScope || current.target != state.directoryTarget
                         else -> false
                     }
-                    if (obsolete) SideEffect { panel = null }
+                    val previousTarget = if (obsolete) {
+                        SideEffect { panel = null }
+                        when (val current = panel) {
+                            is Panel.Move -> current.request.target
+                            is Panel.Name -> current.target
+                            is Panel.New -> current.target
+                            else -> null
+                        }
+                    } else null
                     val show: (Panel) -> Unit = { panel = it }
                     val focus = LocalFocusManager.current
                     val send: (Action) -> Unit = { action ->
@@ -97,7 +125,7 @@ private fun WangFindWindow(state: UiState, search: SearchFrame?, onAction: (Acti
                             if (pinnedSearch && !choosing) PinnedSearchTools(
                                 state, this@BoxWithConstraints.maxHeight, startSelection, toolSend, toolShow,
                             )
-                            Box(Modifier.weight(1f).fillMaxWidth().enterMotion(state.page to state.path)) {
+                            Box(Modifier.weight(1f).fillMaxWidth().enterMotion(state.page to visibleFolder)) {
                                 WithThumbnails(state) {
                                     WithNameMeasure {
                                         ContentGrid(
@@ -106,9 +134,16 @@ private fun WangFindWindow(state: UiState, search: SearchFrame?, onAction: (Acti
                                         )
                                     }
                                 }
+                                if (state.directoryInScope && (panel == null || obsolete)) {
+                                    TargetChangeFeedback(previousTarget, state.directoryTarget,
+                                        state.accessSession, Modifier.align(Alignment.TopCenter))
+                                }
                             }
                             if (!compact) {
-                                state.job?.let { ProgressLine(it) { send(Action.CancelJob) } }
+                                state.job?.let { job ->
+                                    // Retire an in-flight press when the visible ticket changes.
+                                    key(job.ticketId) { ProgressLine(job) { send(Action.CancelJob(job.ticketId)) } }
+                                }
                             }
                             Box(Modifier.fillMaxWidth().enterMotion(
                                 (state.selected.isNotEmpty() to (state.clipboard > 0)), duration = MotionTokens.quick,
@@ -149,7 +184,7 @@ private fun BottomActions(
         }
         state.picking -> Unit
         state.selected.isNotEmpty() -> {
-            val chosen = remember(state.items, state.selected) { state.items.filter { it.path in state.selected } }
+            val chosen = remember(state.items, state.selected, state.offPage) { state.chosenRows() }
             if (chosen.size == state.selected.size) {
                 ActionRow(chosen, state.page == Page.TRASH, menu = false, send = send, show = show)
             } else {
@@ -164,6 +199,8 @@ private fun BottomActions(
 internal fun LazyGridScope.wide(content: @Composable () -> Unit) {
     item(span = { GridItemSpan(maxLineSpan) }) { Column(Modifier.fillMaxWidth()) { content() } }
 }
+
+private class DirectorySelection(var active: Boolean)
 
 private class SearchAnchor(var query: String, var leadingTools: Int = 0)
 
@@ -241,7 +278,21 @@ private fun ContentGrid(
         val leading = (if (scrollingTools) 1 else 0) + (if (resultTools) 1 else 0) +
             (if (state.scan != null) 1 else 0) +
             (if (compact && state.job != null) 1 else 0) +
-            (if (!state.error.isNullOrBlank() || state.retry) 1 else 0)
+            (if (!state.error.isNullOrBlank() || state.retryTicketId != null) 1 else 0)
+        // Selection removes the count row and changes the available height.
+        // Preserve an edge only when the user was already there. Otherwise
+        // leave Compose's keyed file and pixel anchor alone.
+        val selection = remember(listState) { DirectorySelection(choosing) }
+        SideEffect {
+            if (selection.active != choosing && targeted == null && state.items.isNotEmpty()) {
+                if (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0) {
+                    listState.requestScrollToItem(0)
+                } else if (!state.more && !listState.canScrollForward) {
+                    listState.requestScrollToItem(leading + state.items.lastIndex)
+                }
+            }
+            selection.active = choosing
+        }
         val currentLeading by rememberUpdatedState(leading)
         DisposableEffect(listState, directory, positions) {
             onDispose {
@@ -284,7 +335,8 @@ private fun ContentGrid(
         if (multiple && state.selected.size >= MAX_SELECTION && file.path !in state.selected) {
             show(Panel.SelectionLimit)
         } else {
-            send(Action.Select(toggleSelection(state.selected, file.path, multiple)))
+            val paths = toggleSelection(state.selected, file.path, multiple)
+            send(Action.Select(paths, file.takeIf { it.path in paths && it.identity.isNotBlank() }))
         }
     }
     fun open(file: Entry) {
@@ -319,13 +371,16 @@ private fun ContentGrid(
             wide { ProgressLine(scan) { send(Action.CancelScan) } }
         }
         if (compact) state.job?.let { job ->
-            wide { ProgressLine(job) { send(Action.CancelJob) } }
+            wide { key(job.ticketId) { ProgressLine(job) { send(Action.CancelJob(job.ticketId)) } } }
         }
         val error = state.error
+        val retryId = state.retryTicketId
         if (!error.isNullOrBlank()) {
-            wide { Failure(error) { send(if (state.retry) Action.Retry else Action.Refresh) } }
-        } else if (state.retry) {
-            wide { Option(Icons.Default.Refresh, "重试上次操作") { send(Action.Retry) } }
+            wide {
+                key(retryId) { Failure(error) { send(if (retryId != null) Action.Retry(retryId) else Action.Refresh) } }
+            }
+        } else if (retryId != null) {
+            wide { key(retryId) { Option(Icons.Default.Refresh, "重试上次操作") { send(Action.Retry(retryId)) } } }
         }
         when (page) {
             Page.SETTINGS -> settings(state, send, show)
@@ -336,6 +391,7 @@ private fun ContentGrid(
                         state.filter, { send(Action.ApplyFilter(it)) },
                         { focus.clearFocus(); show(Panel.Filters) }, search = false,
                         sizeLabel = null, chooseSize = { show(Panel.Size) },
+                        sourceLabels = state.sourceLabels + state.items.map { it.source },
                     )
                 }
                 if (!browsing) {
@@ -408,7 +464,11 @@ private fun ContentGrid(
                 // Folding a very large extraction can expose this footer immediately. Do not
                 // auto-load every page merely because hundreds of members share one row.
                 if (arrivals?.folded != true) {
-                    LaunchedEffect(page, state.items.size) { send(Action.More) }
+                    // An indexed refresh can reject an old offset and replace an
+                    // equally long page between frames. Re-arm only for a newly
+                    // delivered listing, never for unrelated progress updates.
+                    val generation = if (page == Page.SEARCH || page == Page.HOME) state.listingGeneration else 0L
+                    LaunchedEffect(page, state.items.size, generation) { send(Action.More) }
                 }
             }
         }
@@ -449,6 +509,10 @@ private fun EmptyFiles(state: UiState, pending: Boolean, send: (Action) -> Unit)
         state.page == Page.DUPLICATES ->
             Empty("暂未发现重复文件", "仅比较已索引、可读取且内容已就绪的文件。", Icons.Default.ContentCopy)
         else ->
-            Empty("这个文件夹是空的", if (state.picking) "请前往其他目录选择文件。" else "可以新建文件夹或粘贴文件。")
+            Empty("这个文件夹是空的", when {
+                state.picking -> "请前往其他目录选择文件。"
+                state.page == Page.FILES && state.directoryTarget == null -> "无法确认目标文件夹，请刷新或重新选择。"
+                else -> "可以新建文件夹或粘贴文件。"
+            })
     }
 }

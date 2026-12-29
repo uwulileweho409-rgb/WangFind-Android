@@ -87,7 +87,7 @@ class ParentPathDeviceTest {
                 assertFalse("Do not expose shortened offsets into the complete path", read(mutableListOf()))
             }
             val expected = if (theme == ThemeMode.LIGHT) ColorTokens.day else ColorTokens.night
-            val pixels = path().captureToImage().toPixelMap()
+            val pixels = compose.pixelsOf(path()).toPixelMap()
             var highlighted = 0
             for (y in 0 until pixels.height) for (x in 0 until pixels.width) {
                 if (pixels[x, y].toArgb() == expected.primaryContainer.toArgb()) highlighted++

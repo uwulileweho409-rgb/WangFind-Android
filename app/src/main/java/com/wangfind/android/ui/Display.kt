@@ -22,8 +22,13 @@ internal val Sort.title: String
         Sort.TYPE -> "类型"
     }
 
+// Files is ordered by the filesystem clock even for a restored NEWEST
+// preference. The header, visible choices and checkmark share one mapping.
+internal fun Sort.displayOrderFor(page: Page): Sort =
+    if (page == Page.FILES && this == Sort.NEWEST) Sort.MODIFIED else this
+
 internal fun Sort.titleFor(page: Page): String =
-    if (page == Page.FAVORITES && this == Sort.NEWEST) "收藏顺序" else title
+    if (page == Page.FAVORITES && this == Sort.NEWEST) "收藏顺序" else displayOrderFor(page).title
 
 private val units = arrayOf("B", "KB", "MB", "GB", "TB", "PB", "EB")
 

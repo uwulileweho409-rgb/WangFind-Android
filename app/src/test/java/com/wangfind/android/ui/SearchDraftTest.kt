@@ -14,7 +14,7 @@ class SearchDraftTest {
         page = Page.SEARCH, query = "b", granted = true, items = listOf(row),
         hints = mapOf(row.path to MatchHints(reason = "拼音")),
         selected = setOf(row.path), more = true, scan = Progress("检查文件"),
-        job = Progress("正在复制"), retry = true,
+        job = Progress("正在复制", ticketId = 42L), retryTicketId = 41L,
     )
 
     @Test fun skippedEchoesCannotSupplyFilesHintsOrSelectionForTheNewTitle() {
@@ -30,7 +30,7 @@ class SearchDraftTest {
                 assertTrue(shown.items.isEmpty() && shown.hints.isEmpty() && shown.selected.isEmpty())
                 assertSame(old.job, shown.job)
                 assertSame(old.scan, shown.scan)
-                assertTrue(shown.retry)
+                assertEquals(41L, requireNotNull(shown.retryTicketId))
                 draft.committed(answer)
             }
             val confirmed = old.copy(query = "bysj", items = emptyList(), selected = emptySet())

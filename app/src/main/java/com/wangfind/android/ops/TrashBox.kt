@@ -1,14 +1,30 @@
 package com.wangfind.android.ops
 
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.channels.Channels
+import java.nio.channels.FileChannel
 import java.nio.file.DirectoryIteratorException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.FileSystemException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.DELETE_ON_CLOSE
+import java.nio.file.StandardOpenOption.READ
+import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
@@ -22,7 +38,9 @@ data class TrashEntry(
     val metadataMissing: Boolean = false,
     // A trusted private receipt may still give the correct original path after the
     // shared one disappears. Only a matching pair can offer permanent removal.
-    val receiptPairIntact: Boolean = false
+    val receiptPairIntact: Boolean = false,
+    // Live metadata for this selection only. Never read from or written to a receipt.
+    val payloadBinding: String? = null
 )
 
 /**
@@ -57,6 +75,15 @@ internal class TreeInventory(private val base: Path) {
         }
     }
 
+    // For the short interval across a blocking grant query only. The persistent
+    // receipt format must continue to tolerate unrelated directory time changes.
+    fun addDirectoryState(path: Path, attrs: BasicFileAttributes) {
+        ensure(attrs.isDirectory, "子目录已被替换，请重新选择")
+        add(path, attrs)
+        field(attrs.size().toString())
+        field(attrs.lastModifiedTime().toString())
+    }
+
     fun finish(requireStable: Boolean = false): String {
         ensure(!requireStable || stable, "无法确认目录中的文件身份，已保留原文件")
         val value = Base64.getUrlEncoder().withoutPadding().encodeToString(digest.digest())
@@ -66,12 +93,84 @@ internal class TreeInventory(private val base: Path) {
 
 /** A final metadata-only pass catches late arrivals while earlier children were being hashed. */
 internal fun SafeFiles.treeMetadata(
-    base: Path, task: OpTask, internal: Boolean = false, requireStable: Boolean = true
+    base: Path, task: OpTask, internal: Boolean = false, requireStable: Boolean = true,
+    onDirectory: ((Path, BasicFileAttributes) -> Unit)? = null
 ): String {
     task.check()
     val current = TreeInventory(check(base, internal))
-    task.walk(base, visit = current::add)
+    task.walk(base) { path, attrs ->
+        current.add(path, attrs)
+        if (attrs.isDirectory && path != base) onDirectory?.invoke(path, attrs)
+    }
     return current.finish(requireStable)
+}
+
+/**
+ * One digest per tree, plus just the subdirectory names in parent-first order.
+ * Both sides of a move share the memory budget. Overflow uses the same private,
+ * delete-on-close storage as OwnedTree. No public path is used for scratch space.
+ */
+internal class DirectoryChecks(private val fs: SafeFiles, private val bufferLimit: Int = 1024 * 1024) : Closeable {
+    private data class Tree(val base: Path, val internal: Boolean, val count: Long, val stamp: String)
+    private val trees = mutableListOf<Tree>()
+    private val memory = object : ByteArrayOutputStream() {
+        fun input() = ByteArrayInputStream(buf, 0, count)
+    }
+    private var output = DataOutputStream(memory)
+    private var journal: FileChannel? = null
+
+    private fun remember(name: String) {
+        if (journal == null && memory.size() + 2 + name.length * 3 > bufferLimit) {
+            val dir = Files.createDirectories(fs.receipts)
+            ensure(dir.stat().isDirectory, "无法使用应用校验目录")
+            val channel = FileChannel.open(dir.resolve("operation-" + UUID.randomUUID()),
+                READ, WRITE, CREATE_NEW, DELETE_ON_CLOSE)
+            journal = channel
+            output = DataOutputStream(BufferedOutputStream(Channels.newOutputStream(channel)))
+            memory.writeTo(output)
+        }
+        output.writeUTF(name)
+    }
+
+    fun metadata(base: Path, task: OpTask, internal: Boolean = false, requireStable: Boolean = true): String {
+        val proof = TreeInventory(base)
+        var count = 0L
+        val result = fs.treeMetadata(base, task, internal, requireStable) { path, attrs ->
+            remember(base.relativize(path).toString())
+            proof.addDirectoryState(path, attrs)
+            count++
+        }
+        if (count != 0L) trees.add(Tree(base, internal, count, proof.finish()))
+        return result
+    }
+
+    fun verify(task: OpTask) {
+        if (trees.isEmpty()) return
+        task.check()
+        output.flush()
+        val reader = DataInputStream(journal?.let {
+            BufferedInputStream(Channels.newInputStream(it.position(0L)))
+        } ?: memory.input())
+        for (tree in trees) {
+            val base = fs.check(tree.base, tree.internal)
+            ensure(base.stat().isDirectory, "目录已被替换，请重新选择")
+            val current = TreeInventory(base)
+            var remaining = tree.count
+            while (remaining-- > 0) {
+                task.check()
+                val child = base.resolve(reader.readUTF())
+                ensure(child != base && child.startsWith(base) && child == child.normalize(), "目录校验记录异常")
+                // NOFOLLOW on each parent before any descendant. No readdir or file reads.
+                current.addDirectoryState(child, child.stat())
+            }
+            ensure(current.finish() == tree.stamp, "子目录已变化，已停止操作")
+        }
+        task.check()
+    }
+
+    override fun close() {
+        journal?.close()
+    }
 }
 
 /**
@@ -83,7 +182,8 @@ internal class TrashBox(private val fs: SafeFiles) {
     private data class Proof(val keys: String, val bytes: ByteArray)
     private data class Receipt(val item: TrashEntry, val stamp: String?, val proof: Proof?)
     private data class Record(
-        val slot: Path, val item: TrashEntry, val binding: String, val stamp: String?, val proof: Proof?
+        val slot: Path, val item: TrashEntry, val binding: String, val stamp: String?, val proof: Proof?,
+        val payload: BasicFileAttributes
     ) {
         val data: Path get() = slot.resolve("data")
     }
@@ -116,6 +216,11 @@ internal class TrashBox(private val fs: SafeFiles) {
         return digest(root, root.stat().fileKey(), slot.parent.stat().fileKey(), attrs.fileKey())
     }
 
+    // Bind even an unverified legacy row to the slot and the object actually listed.
+    // The original path, recorded size and receipt status cannot identify that object.
+    private fun payloadBinding(anchor: String, attrs: BasicFileAttributes) =
+        digest(anchor, attrs.fileKey(), attrs.isDirectory, attrs.size(), attrs.lastModifiedTime())
+
     private fun metadataKeys(slot: Path): String = digest(
         fs.receipts.stat().fileKey(), receipt(slot.fileName.toString()).stat().fileKey(), meta(slot).stat().fileKey()
     )
@@ -146,8 +251,8 @@ internal class TrashBox(private val fs: SafeFiles) {
 
     /**
      * V5 binds every regular file's contents to the ordered metadata. Keep only two
-     * incremental hashes in memory. At purge, also journal each digest for a second
-     * comparison immediately before deleting its own path.
+     * incremental hashes in memory. For multi-node removal, journal each digest
+     * for a second comparison immediately before deleting its own path.
      */
     private fun snapshot(
         base: Path, task: OpTask, internal: Boolean = false, selected: OwnedTree? = null
@@ -172,7 +277,9 @@ internal class TrashBox(private val fs: SafeFiles) {
     }
 
     fun put(
-        path: Path, task: OpTask, expected: String? = null, verifyCopy: () -> Unit = {}
+        path: Path, task: OpTask, expected: String? = null,
+        verifyPublishedTree: (DirectoryChecks) -> Unit = {}, verifyDestination: () -> Unit = {},
+        verifyCopy: () -> Unit = {}
     ): TrashEntry {
         val origin = fs.parentOf(path)
         val root = fs.root(path)
@@ -180,6 +287,7 @@ internal class TrashBox(private val fs: SafeFiles) {
         val before = path.stat()
         val captured = snapshot(path, task)
         val (size, metadata, stamp) = captured
+        if (before.isDirectory) fs.sourceTreeCheck?.invoke(path.toString(), metadata)
         ensure(expected == null || expected == metadata, "源文件已变化，已保留原文件")
         val id = UUID.randomUUID().toString()
         val entry = TrashEntry(id, path.toFile(), System.currentTimeMillis(), before.isDirectory, size)
@@ -210,26 +318,43 @@ internal class TrashBox(private val fs: SafeFiles) {
                     Proof(keys, bytes)
                 }
             }
-            val record = Record(slot, entry, anchor, stamp, proof)
+            val item = entry.copy(payloadBinding = payloadBinding(anchor, before))
+            val record = Record(slot, item, anchor, stamp, proof, before)
             prepared = record
-            task.check()
+            task.commitCheck()
+            val lateStamp = if (before.isRegularFile) optionalChangeTime(path) else null
             // Nested edits need not change the top directory. Never move an unverified
             // late arrival into a slot whose receipt describes a different selection.
             ensure(snapshot(path, task) == captured, "源文件已变化，已保留原文件")
             // For a cross-volume move, re-read the published destination last.
             verifyCopy()
-            // Cross-volume transfers already recheck both trees in verifyCopy.
-            if (before.isDirectory && expected == null) {
-                ensure(fs.treeMetadata(path, task) == metadata, "源目录已变化，已保留原文件")
+            // Compare each tree once after the potentially blocking grant query.
+            // Check the live grant again after a long walk, even without AppOps events.
+            val directories = if (before.isDirectory) DirectoryChecks(fs) else null
+            directories.use {
+                if (it != null) {
+                    task.commitCheck()
+                    ensure(it.metadata(path, task) == metadata, "源目录已变化，已保留原文件")
+                    verifyPublishedTree(it)
+                }
+                task.commitCheck()
+                it?.verify(task)
             }
+            // Directory checks can outlive the receipt or a published copy.
+            // Verify these small, fixed bindings at the actual move boundary.
             requireMetadata(record, proof)
+            verifyDestination()
+            task.check()
             fs.requireParent(path, origin)
             ensure(before.matches(fs.check(path).stat()), "文件已变化，请刷新后重试")
             data.requireAbsent()
+            if (lateStamp != null) ensure(lateStamp == preciseUnixChangeTime(
+                fs.check(path), singleLink = false), "源文件已变化，已保留原文件")
+            task.check()
             // The UUID owns a fresh directory on the same volume. Never let an EXDEV
             // fallback copy then delete a source, even on a nested mount.
             Files.move(path, data, ATOMIC_MOVE)
-            return entry.copy(metadataMissing = anchor.length != DIGEST_LENGTH ||
+            return item.copy(metadataMissing = anchor.length != DIGEST_LENGTH ||
                 stamp.length != DIGEST_LENGTH || proof.keys.length != DIGEST_LENGTH,
                 receiptPairIntact = anchor.length == DIGEST_LENGTH && proof.keys.length == DIGEST_LENGTH)
         } catch (e: Exception) {
@@ -285,12 +410,13 @@ internal class TrashBox(private val fs: SafeFiles) {
         } catch (_: SecurityException) {
             null
         }
-        val item = trusted?.item
+        val origin = trusted?.item
             ?: parse(meta(slot), root, id, attr, anchor, trusted = false)?.item
             ?: TrashEntry(id, root.resolve("恢复文件_" + id.take(8)).toFile(),
                 slot.stat().lastModifiedTime().toMillis(), attr.isDirectory,
                 if (attr.isRegularFile) attr.size() else 0, metadataMissing = true)
-        val record = Record(slot, item, anchor, trusted?.stamp, trusted?.proof)
+        val item = origin.copy(payloadBinding = payloadBinding(anchor, attr))
+        val record = Record(slot, item, anchor, trusted?.stamp, trusted?.proof, attr)
         val proof = record.proof ?: return record
         return try {
             requireMetadata(record, proof)
@@ -338,7 +464,15 @@ internal class TrashBox(private val fs: SafeFiles) {
             try {
                 val bin = fs.check(root.resolve(TRASH), internal = true)
                 val slot = bin.resolve(id)
-                if (!slot.existsWithoutLinks()) null else read(root, slot)
+                val present = try {
+                    slot.existsWithoutLinks()
+                } catch (failure: FileSystemException) {
+                    // A different volume can have a regular file named like the bin.
+                    // Only this confirmed ENOTDIR case proves there can be no slot.
+                    if (!bin.stat().isRegularFile) throw failure
+                    false
+                }
+                if (present) read(root, slot) else null
             } catch (_: java.nio.file.NoSuchFileException) {
                 null
             }
@@ -346,41 +480,84 @@ internal class TrashBox(private val fs: SafeFiles) {
         return records.singleOrNull() ?: throw IOException("未找到唯一的回收记录，请刷新")
     }
 
-    fun restore(id: String, name: String?, directory: File?, task: OpTask): File {
+    fun restoreMetadata(id: String, payload: String?, task: OpTask): String {
         val record = find(id)
+        ensure(record.payload.isDirectory && payload != null && payload == record.item.payloadBinding,
+            "回收文件夹已变化，请重新选择")
+        return fs.treeMetadata(record.data, task, internal = true, requireStable = false)
+    }
+
+    fun restore(
+        id: String, name: String?, directory: File?, task: OpTask, onCommitted: (File) -> Unit = {},
+        checkSelection: (TrashEntry) -> Unit = {}, checkDirectory: ((String) -> Unit)? = null
+    ): File {
+        val record = find(id)
+        checkSelection(record.item)
         val original = record.item.original
         val folder = directory ?: original.parentFile ?: throw IOException("请指定还原文件夹")
-        val target = fs.target(folder, name ?: original.name)
+        val target = try {
+            fs.target(folder, name ?: original.name)
+        } catch (occupied: FileAlreadyExistsException) {
+            // A deep replacement need not change the top directory. Only the
+            // conflicting folder needs a metadata walk before the prompt.
+            if (record.payload.isDirectory && checkDirectory != null) {
+                checkDirectory(fs.treeMetadata(record.data, task, internal = true, requireStable = false))
+            }
+            throw occupied
+        }
         ensure(fs.root(target) == fs.root(record.slot), "请还原到同一存储设备")
         val parent = fs.parentOf(target)
-        val before = record.data.stat()
+        // Keep the exact attributes used by read() for checkSelection through publication.
+        // A swap during the callback or target checks must fail before hashing the replacement.
+        val before = record.payload
+        ensure(before.matches(fs.check(record.data, internal = true).stat()),
+            "回收文件已变化，请重新选择")
         // An edited or legacy payload can be recovered. Bind the current tree instead
         // of requiring the old purge stamp, then check for changes during this restore.
         val selected = snapshot(record.data, task, internal = true)
-        task.check()
+        // Reuse this inventory after a prompt. It also covers a late name
+        // conflict first detected during publish, without a separate walk.
+        if (before.isDirectory) checkDirectory?.invoke(selected.metadata)
+        task.commitCheck()
+        val lateStamp = if (before.isRegularFile) optionalChangeTime(record.data) else null
         ensure(snapshot(record.data, task, internal = true) == selected,
             "回收文件在还原过程中已变化，请刷新后重试")
-        if (before.isDirectory) {
-            // A legacy or weakly identified payload must still be recoverable. Compare
-            // against this restore's selection, never an old permanent-deletion stamp.
-            ensure(fs.treeMetadata(record.data, task, internal = true, requireStable = false) == selected.metadata,
-                "回收文件夹在还原过程中已变化，请刷新后重试")
-        }
         // A configured root can include several devices. A plain cross-device move may
         // copy directly into a visible name and delete the only recoverable payload.
         ensure(fs.sameVolume(record.data, parent.directory),
             "无法确认还原位置与回收站在同一设备，已保留回收内容")
+        val directories = if (before.isDirectory) DirectoryChecks(fs) else null
+        directories.use {
+            if (it != null) {
+                task.commitCheck()
+                // Retain recovery of legacy entries without requiring an old purge stamp.
+                ensure(it.metadata(record.data, task, internal = true, requireStable = false) == selected.metadata,
+                    "回收文件夹在还原过程中已变化，请刷新后重试")
+            }
+            task.commitCheck()
+            it?.verify(task)
+        }
         requireBinding(record)
+        if (lateStamp != null) ensure(lateStamp == preciseUnixChangeTime(
+            fs.check(record.data, internal = true), singleLink = false),
+            "回收文件在还原过程中已变化，请刷新后重试")
+        task.check()
         fs.publish(record.data, target, before, parent)
+        onCommitted(target.toFile())
         removeMetadata(record)
         fs.announce(target, before)
         return target.toFile()
     }
 
-    private fun verifyForPurge(record: Record, task: OpTask, selected: OwnedTree?): Proof {
+    private fun purgeProof(record: Record): Proof {
         val proof = record.proof ?: throw IOException("无法确认恢复记录，请先恢复并核对文件")
         ensure(record.item.receiptPairIntact && !record.item.metadataMissing && record.stamp != null,
             "无法确认原始信息，请先恢复并核对文件")
+        return proof
+    }
+
+    private fun verifyForPurge(record: Record, task: OpTask, selected: OwnedTree?): Proof {
+        val proof = purgeProof(record)
         val before = record.data.stat()
         val inventory = snapshot(record.data, task, internal = true, selected = selected)
         ensure(inventory.bytes == record.item.size && inventory.stamp == record.stamp &&
@@ -397,14 +574,69 @@ internal class TrashBox(private val fs: SafeFiles) {
         return record.item
     }
 
+    // An additional change detector for edits to already-read bytes during a large
+    // digest. Unsupported stores retain the two-pass path. Real I/O errors abort.
+    private fun changeTime(path: Path): FileTime? = preciseUnixChangeTime(path)
+
+    /**
+     * A V5 receipt for a regular file commits to exactly one full content hash
+     * and its identity inventory. Verify it at the unlink boundary itself: no
+     * child can be removed between checking this stamp and checking the file.
+     * Never reuse a batch preflight, and never authorize a purge by metadata alone.
+     */
+    private fun purgeFile(
+        record: Record, task: OpTask, readChangeTime: (Path) -> FileTime?, onCommitted: () -> Unit
+    ): Boolean {
+        val data = record.data
+        ensure(record.slot == fs.root(data).resolve(TRASH).resolve(record.item.id), "拒绝删除此路径")
+        val before = fs.check(data, internal = true).stat()
+        ensure(before.isRegularFile && !before.fileKey()?.toString().isNullOrEmpty(), "无法确认文件身份")
+        val changedAt = readChangeTime(data) ?: return false
+        task.check()
+        requireMetadata(record, purgeProof(record))
+        task.check()
+        ensure(before.matches(fs.check(data, internal = true).stat()), "回收文件已变化")
+        // Computes the V5 stamp from bytes and metadata, then revalidates both
+        // receipt files and the volume/bin/slot binding after the blocking read.
+        val proof = verifyForPurge(record, task, null)
+        task.check()
+        ensure(changedAt == readChangeTime(fs.check(data, internal = true)),
+            "回收文件已变化，请先恢复并核对文件")
+        // The last receipt verification can itself block while another writer edits
+        // already-hashed bytes and restores mtime. Recheck change time afterwards.
+        task.commitCheck()
+        requireMetadata(record, proof)
+        task.check()
+        ensure(before.matches(fs.check(data, internal = true).stat()), "回收文件已变化")
+        ensure(changedAt == readChangeTime(fs.check(data, internal = true)),
+            "回收文件已变化，请先恢复并核对文件")
+        task.check()
+        ensure(before.matches(fs.check(data, internal = true).stat()), "回收文件已变化")
+        Files.delete(data)
+        onCommitted()
+        task.advance(data.fileName.toString(), complete = true)
+        return true
+    }
+
     /** Only called after explicit permanent deletion confirmation by the user. */
-    fun purge(id: String, task: OpTask) {
+    fun purge(id: String, task: OpTask, readChangeTime: (Path) -> FileTime? = ::changeTime) =
+        purge(id, task, readChangeTime, {})
+
+    fun purge(id: String, task: OpTask, readChangeTime: (Path) -> FileTime?, onCommitted: () -> Unit) =
+        purgeConfirmed(id, task, readChangeTime, {}, onCommitted)
+
+    fun purgeConfirmed(
+        id: String, task: OpTask, readChangeTime: (Path) -> FileTime?,
+        checkSelection: (TrashEntry) -> Unit, onCommitted: () -> Unit
+    ) {
         val record = find(id)
-        OwnedTree(fs, record.data).use { selected ->
-            val proof = verifyForPurge(record, task, selected)
-            // An in-place edit can preserve a receipt's key, length and modification time.
-            // Bind the original bytes as well, on both sides of each payload verification.
-            selected.erase(task) { requireMetadata(record, proof) }
+        checkSelection(record.item)
+        if (record.item.directory || !purgeFile(record, task, readChangeTime, onCommitted)) {
+            OwnedTree(fs, record.data).use { selected ->
+                val proof = verifyForPurge(record, task, selected)
+                // A child may be edited while another child is being checked.
+                selected.erase(task, onRootDeleted = onCommitted) { requireMetadata(record, proof) }
+            }
         }
         removeMetadata(record)
     }

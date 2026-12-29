@@ -17,7 +17,10 @@ import androidx.compose.material.icons.outlined.CheckCircleOutline
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,6 +38,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -162,6 +166,7 @@ private fun MarkedText(
     ranges: List<IntRange> = emptyList(),
     keepSuffix: Boolean = false,
     parentPrefix: Int? = null,
+    sizeRange: IntRange? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val marked = remember(label, terms, ranges, colors) {
@@ -189,7 +194,29 @@ private fun MarkedText(
     val split = if (keepSuffix) extensionOffset(label) else -1
     val color = if (primary) colors.onSurface else colors.onSurfaceVariant
     val style = if (primary) DensityTokens.current.title else MaterialTheme.typography.bodySmall
-    if (split < 0 && parentPrefix == null) {
+    if (sizeRange != null) {
+        // Android can split "602 B" after a long writer name. Only when
+        // this happens, break before the size without changing the text or
+        // highlight offsets. Re-evaluate the natural lines after a resize.
+        var splitWidth by remember(marked, sizeRange, LocalDensity.current) { mutableIntStateOf(-1) }
+        val detail = remember(marked, sizeRange, splitWidth) {
+            if (splitWidth < 0) marked else buildAnnotatedString {
+                append(marked)
+                addStyle(ParagraphStyle(), sizeRange.first, marked.length)
+            }
+        }
+        Text(
+            detail, color = color, style = style, maxLines = lines, overflow = TextOverflow.Ellipsis,
+            onTextLayout = { layout ->
+                val width = layout.layoutInput.constraints.maxWidth
+                if (splitWidth >= 0) {
+                    if (splitWidth != width) splitWidth = -1
+                } else if (layout.lineCount < lines &&
+                    layout.getLineForOffset(sizeRange.first) != layout.getLineForOffset(sizeRange.last)
+                ) splitWidth = width
+            },
+        )
+    } else if (split < 0 && parentPrefix == null) {
         Text(
             marked, textAlign = if (centered) TextAlign.Center else TextAlign.Start,
             color = color, style = style, maxLines = lines, overflow = TextOverflow.Ellipsis,
@@ -350,7 +377,7 @@ internal fun FileTile(
                             page == Page.FILES -> 2
                             else -> 1
                         },
-                        ranges = detail.ranges,
+                        ranges = detail.ranges, sizeRange = detail.sizeRange,
                     )
                 }
                 if (path.value.isNotEmpty()) MarkedText(

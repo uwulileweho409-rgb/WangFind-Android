@@ -17,7 +17,17 @@ class DisplayRulesTest {
 
     @Test fun savedOrderIsDistinctFromFileArrivalTimeInBothSortControls() {
         assertEquals("收藏顺序", Sort.NEWEST.titleFor(Page.FAVORITES))
-        assertEquals("新增时间", Sort.NEWEST.titleFor(Page.FILES))
+        assertEquals("新增时间", Sort.NEWEST.titleFor(Page.HOME))
+        // Native Files sorts by actual mtime. Its default and explicit
+        // modification-time choices must resolve to one entry and one label.
+        assertEquals("修改时间", Sort.NEWEST.titleFor(Page.FILES))
+        assertEquals("修改时间", Sort.MODIFIED.titleFor(Page.FILES))
+        assertEquals(Sort.MODIFIED, Sort.NEWEST.displayOrderFor(Page.FILES))
+        val options = Sort.entries.filter { it.displayOrderFor(Page.FILES) == it }
+        assertEquals(setOf(Sort.NAME, Sort.SIZE, Sort.TYPE, Sort.MODIFIED), options.toSet())
+        for (page in listOf(Page.FAVORITES, Page.SEARCH, Page.HOME)) {
+            assertEquals(Sort.entries, Sort.entries.map { it.displayOrderFor(page) })
+        }
         assertEquals("新增时间", Sort.NEWEST.titleFor(Page.SEARCH))
         assertEquals("大小", Sort.SIZE.titleFor(Page.FAVORITES))
     }

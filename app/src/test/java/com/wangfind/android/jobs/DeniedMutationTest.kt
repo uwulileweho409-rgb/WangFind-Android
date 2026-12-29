@@ -88,7 +88,7 @@ class DeniedMutationTest : QueueGrantFixture() {
             assertEquals(listOf(other.name), card.list()!!.toList())
         }
         authorize(AppOpsManager.MODE_ALLOWED)
-        queue.retryLast()
+        queue.rows.value.forEach { queue.retryLast(it.id) }
         barrier()
         originals.forEach { it.verify() }
         assertEquals(setOf(source.name, archive.name, "new-session-marker"), primary.list()!!.toSet())
@@ -107,7 +107,7 @@ class DeniedMutationTest : QueueGrantFixture() {
         assertEquals(listOf(source.name), primary.list()!!.toList())
         assertTrue(card.list()!!.isEmpty())
         authorize(AppOpsManager.MODE_ALLOWED)
-        queue.retryLast()
+        queue.retryLast(queue.rows.value.single().id)
         barrier()
         original.verify()
         assertTrue(card.list()!!.isEmpty())

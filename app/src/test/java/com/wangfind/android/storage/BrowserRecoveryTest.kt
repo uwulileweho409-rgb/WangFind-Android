@@ -111,6 +111,244 @@ class BrowserRecoveryTest {
         assertTrue(index.isReady(volume.root))
     }
 
+    @Test fun deletedChildIsNotRedisplayedEvenWhenTheParentTimestampIsRestored() = runBlocking<Unit> {
+        val directory = File(root, "QuarkArchive").apply { mkdir() }
+        val files = (0..13).map { file("QuarkArchive/item-${it.toString().padStart(2, '0')}.txt") }
+        baseline(files.map(::entry))
+        val stamp = directory.lastModified()
+        book.stage(volume.root, directory, stamp, System.currentTimeMillis(), 13L)
+        book.commit(volume.root, 13L)
+        val client = Browser(index, book)
+        assertTrue(files.first().delete())
+        assertTrue(directory.setLastModified(stamp))
+        assertTrue(book.current(volume.root, directory, stamp))
+        assertNotNull(index.get(files.first().path))
+        assertEquals(files.drop(1).take(10).map { it.path },
+            client.displayPage(directory, roots, Sort.NAME, false, 10, 0).map { it.path })
+        assertEquals(files.drop(1).map { it.path },
+            client.displayPage(directory, roots, Sort.NAME, false, 73, 0, forceLive = true).map { it.path })
+        // A UI lookup must not write to the index. Only the scanner commits removals.
+        assertNotNull(index.get(files.first().path))
+    }
+
+    @Test fun readyButEmptyCheckpointCannotHideNewDirectMembership() = runBlocking<Unit> {
+        // This mtime was observed while the folder was empty and restored by an
+        // external writer. A committed timestamp is not a membership proof.
+        val directory = File(root, "empty").apply { mkdir() }
+        baseline(emptyList())
+        val stamp = directory.lastModified()
+        book.stage(volume.root, directory, stamp, System.currentTimeMillis(), 71L)
+        book.commit(volume.root, 71L)
+        val fresh = file("empty/brand-new.pdf")
+        assertTrue(directory.setLastModified(stamp))
+        assertTrue(book.current(volume.root, directory, stamp))
+        val client = Browser(index, book)
+        assertTrue(client.page(directory, roots, Sort.NAME, false, 73, 0).isEmpty())
+        assertEquals(listOf(fresh.path), client.displayPage(directory, roots, Sort.NAME, false, 73, 0)
+            .map { it.path })
+        assertNull("Viewing is not an index mutation", index.get(fresh.path))
+    }
+
+    @Test fun currentTimestampAndValidCachedRowsStillMissAQuarkArchiveCreation() = runBlocking<Unit> {
+        val directory = File(root, "QuarkArchive").apply { mkdir() }
+        val existing = (1..13).map { file("QuarkArchive/item-%02d.txt".format(java.util.Locale.ROOT, it)) }
+        baseline(existing.map(::entry))
+        val stamp = directory.lastModified()
+        book.stage(volume.root, directory, stamp, System.currentTimeMillis(), 72L)
+        book.commit(volume.root, 72L)
+        val fresh = file("QuarkArchive/item-00.txt")
+        assertTrue(directory.setLastModified(stamp))
+        assertTrue(book.current(volume.root, directory, stamp))
+        assertEquals(13, index.children(directory.path, Sort.NAME, 99).size)
+        val client = Browser(index, book)
+        // First page contains only real files, so checking only cached rows cannot detect the gap.
+        assertEquals((listOf(fresh) + existing).take(5).map { it.path },
+            client.displayPage(directory, roots, Sort.NAME, false, 5, 0).map { it.path })
+        assertEquals((listOf(fresh) + existing).map { it.path },
+            client.displayPage(directory, roots, Sort.NAME, false, 73, 0).map { it.path })
+        assertNull(index.get(fresh.path))
+    }
+
+    @Test fun deletingAnEarlierChildChangesTheOffsetEvenWhenCachedPageRowsSurvived() = runBlocking<Unit> {
+        val directory = File(root, "QuarkArchive").apply { mkdir() }
+        val existing = (0..13).map { file("QuarkArchive/item-%02d.txt".format(java.util.Locale.ROOT, it)) }
+        baseline(existing.map(::entry))
+        val stamp = directory.lastModified()
+        book.stage(volume.root, directory, stamp, System.currentTimeMillis(), 73L)
+        book.commit(volume.root, 73L)
+        assertTrue(existing.first().delete())
+        assertTrue(directory.setLastModified(stamp))
+        assertTrue(book.current(volume.root, directory, stamp))
+        val client = Browser(index, book)
+        assertEquals(existing.drop(6).take(5).map { it.path },
+            client.displayPage(directory, roots, Sort.NAME, false, 5, 5).map { it.path })
+        assertNotNull("A live view must not modify the index", index.get(existing.first().path))
+    }
+
+    @Test fun coldBrowseDoesNotOpenOrCreateAFileIndex() = runBlocking<Unit> {
+        val scratchName = "unopened-browser-" + UUID.randomUUID() + ".db"
+        val cold = FileIndex(context, scratchName)
+        try {
+            cold.setRoots(setOf(volume.root))
+            val current = file("QuarkArchive/current.pdf")
+            assertFalse(context.getDatabasePath(scratchName).exists())
+            assertEquals(listOf(current.path),
+                Browser(cold).displayPage(current.parentFile!!, roots, Sort.NAME, false, 73, 0).map { it.path })
+            assertFalse("A file page must not create or recover the index", context.getDatabasePath(scratchName).exists())
+        } finally {
+            cold.close()
+            context.deleteDatabase(scratchName)
+        }
+    }
+
+    @Test fun nativeQuarkArchiveReadStatsOnlyFourteenDirectChildren() = runBlocking<Unit> {
+        val directory = File(root, "QuarkArchive").apply { mkdir() }
+        val deeper = File(directory, "archive-deep").apply { mkdir() }
+        val other = File(root, "unrelated").apply { mkdir() }
+        val direct = (1..13).map { file("QuarkArchive/item-${it.toString().padStart(2, '0')}.txt") }
+        repeat(7189) { n ->
+            val elsewhere = if (n % 2 == 0) deeper else other
+            Files.createFile(File(elsewhere, "nested-$n.bin").toPath())
+        }
+        val statCalls = mutableListOf<String>()
+        val client = Browser(index, readFacts = { path ->
+            statCalls.add(path.path)
+            Boundaries.stat(path)
+        })
+        val rows = client.displayPage(directory, roots, Sort.NAME, false, 73, 0)
+        val expected = (listOf(deeper) + direct).map { it.path }
+        assertEquals(expected, rows.map { it.path })
+        // Two checks of the parent (identity before and after); exactly one lstat
+        // of each direct child, zero of 7,189 nested/unrelated descendants.
+        assertEquals(2, statCalls.count { it == directory.path })
+        assertEquals(expected.toSet(), statCalls.filterNot { it == directory.path }.toSet())
+        assertEquals(16, statCalls.size)
+        assertFalse(context.getDatabasePath(name).exists())
+    }
+
+    @Test fun missingIndexSchemaCannotBlockVisibleDirectoryMembership() = runBlocking<Unit> {
+        val file = file("QuarkArchive/present.pdf")
+        baseline(listOf(entry(file)))
+        index.close()
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
+            raw.execSQL("DROP TABLE files")
+        }
+        index = FileIndex(context, name)
+        index.setRoots(setOf(volume.root))
+        // Open the damaged private database first: this is not just the cold fallback.
+        assertTrue(index.isReady(volume.root))
+        assertTrue(runCatching { index.get(file.path) }.exceptionOrNull() is android.database.sqlite.SQLiteException)
+        val visible = Browser(index, book).displayPage(file.parentFile!!, roots, Sort.NAME, false, 73, 0)
+        assertEquals(file.path, visible.single().path)
+        assertEquals(file.length(), visible.single().size)
+        assertEquals("synthetic", file.readText())
+    }
+
+    @Test fun strictDecorationNeverLetsMetadataChangePhysicalFactsOrClaimWeakIdentity() {
+        val raw = Entry("/volume/native.pdf", "native.pdf", size = 9, modified = 10, identity = "3:4",
+            root = "/volume", ext = "pdf", mime = "application/pdf", kind = "文档")
+        val cached = raw.copy(name = "wrong", mime = "image/png", kind = "图片",
+            source = "已确认来源", seen = 100, added = 110, pending = true)
+        val decorated = Browser.reconcileLive(raw, cached, strict = true)
+        assertEquals(raw.name, decorated.name)
+        assertEquals(raw.path, decorated.path)
+        assertEquals(raw.size, decorated.size)
+        assertEquals(raw.modified, decorated.modified)
+        assertEquals(raw.identity, decorated.identity)
+        assertEquals(raw.mime, decorated.mime)
+        assertEquals(raw.kind, decorated.kind)
+        assertEquals("已确认来源", decorated.source)
+        assertTrue(decorated.pending)
+        val unproven = raw.copy(identity = "")
+        val weak = Browser.reconcileLive(unproven, cached.copy(identity = ""), strict = true)
+        assertEquals("未知", weak.source)
+        assertEquals(0L, weak.added)
+        assertTrue(weak.pending)
+        val replacement = raw.copy(identity = "3:5")
+        assertEquals(replacement, Browser.reconcileLive(replacement, cached, strict = true))
+        val rewritten = raw.copy(size = 17)
+        assertEquals(rewritten.copy(pending = true), Browser.reconcileLive(rewritten, cached, strict = true))
+    }
+
+    @Test fun nativeNewestAndTypePaginationStayStableAcrossMetadataAvailability() = runBlocking<Unit> {
+        val now = System.currentTimeMillis()
+        val older = file("a.txt")
+        val newer = file("b.txt")
+        Files.setLastModifiedTime(older.toPath(), java.nio.file.attribute.FileTime.fromMillis(now - 20_000))
+        Files.setLastModifiedTime(newer.toPath(), java.nio.file.attribute.FileTime.fromMillis(now - 10_000))
+        // The host shadow may not expose an inode. Inject synthetic *distinct*
+        // identities here solely to exercise the exact-match enrichment path.
+        fun fixtureFacts(path: File) = Boundaries.stat(path)?.copy(identity = "fixture:${path.name}")
+        baseline(listOf(entry(older).copy(identity = fixtureFacts(older)!!.identity,
+            added = now - 1_000, kind = "视频", mime = "video/mp4"),
+            entry(newer).copy(identity = fixtureFacts(newer)!!.identity, added = now - 5_000)))
+        assertEquals(older.path, index.children(volume.root, Sort.NEWEST, 1).single().path)
+        val client = Browser(index, readFacts = ::fixtureFacts)
+        suspend fun list(sort: Sort) = (0..1).map { offset ->
+            client.displayPage(root, roots, sort, false, 1, offset).single().path
+        }
+        assertEquals(listOf(newer.path, older.path), list(Sort.NEWEST))
+        assertEquals(listOf(older.path, newer.path), list(Sort.TYPE))
+        index.close()
+        // Closed/cold metadata never changes filesystem ordering, even on the
+        // next page. The prior file index is not opened by this view.
+        assertEquals(listOf(newer.path, older.path), list(Sort.NEWEST))
+        assertEquals(listOf(older.path, newer.path), list(Sort.TYPE))
+    }
+
+    @Test fun nativeDisplayIncludesOneOverflowSentinelWithoutChangingLegacyLimit() = runBlocking<Unit> {
+        val directory = File(root, "large-selection").apply { mkdir() }
+        val names = List(2002) { n -> "file-${n.toString().padStart(4, '0')}.txt" }
+        names.forEach { Files.createFile(File(directory, it).toPath()) }
+        val visible = browser.displayPage(directory, roots, Sort.NAME, false, Browser.MAX_DISPLAY_PAGE, 0)
+        assertEquals(2001, Browser.MAX_DISPLAY_PAGE)
+        assertEquals(names.take(2001), visible.map { it.name })
+        assertEquals(names.take(2000),
+            browser.page(directory, roots, Sort.NAME, false, Browser.MAX_DISPLAY_PAGE, 0,
+                forceLive = true).map { it.name })
+        assertEquals(names.take(2001),
+            browser.displayPage(directory, roots, Sort.NAME, false, Int.MAX_VALUE, 0).map { it.name })
+    }
+
+    @Test fun sortedSavedPathsHaveNativeStableTiesBeforeAndAfterMetadataBecomesUnavailable() = runBlocking<Unit> {
+        val sameName = listOf("Z", "A", "X", "C").map { file("$it/同名.pdf") }.onEach {
+            Files.setLastModifiedTime(it.toPath(), java.nio.file.attribute.FileTime.fromMillis(1_700_000_000_000))
+        }
+        // Inject distinct test identities if the host shadow lacks actual inodes.
+        fun fixtureFacts(path: File) = Boundaries.stat(path)?.copy(identity = "fixture:${path.path}")
+        baseline(sameName.map { file ->
+            entry(file).copy(identity = fixtureFacts(file)!!.identity, added = 1_710_000_000_000)
+        })
+        val client = Browser(index, readFacts = ::fixtureFacts)
+        val paths = sameName.map { it.path }
+        suspend fun verify() {
+            // The default is still the exact saved preference order, not sorted names.
+            assertEquals(paths, client.saved(paths, roots).map { it.path })
+            for (sort in Sort.entries) {
+                val pages = paths.indices.map { offset ->
+                    client.saved(paths, roots, limit = 1, offset = offset, sort = sort).single().path
+                }
+                assertEquals(sort.name, paths.sorted(), pages)
+            }
+        }
+        verify()
+        index.close()
+        verify()
+    }
+
+    @Test fun strictMimeHintOnlyDecoratesExactVersionWithUnknownNativeMime() {
+        val raw = Entry("/volume/blob", "blob", identity = "3:4", modified = 10, size = 9,
+            root = "/volume", mime = "application/octet-stream")
+        val identified = raw.copy(mime = "image/png")
+        assertEquals("image/png", Browser.reconcileLive(raw, identified, strict = true).mime)
+        assertEquals("application/octet-stream",
+            Browser.reconcileLive(raw, identified.copy(mime = "image/png\n"), strict = true).mime)
+        assertEquals("application/octet-stream",
+            Browser.reconcileLive(raw, identified.copy(identity = "3:5"), strict = true).mime)
+        assertEquals("application/octet-stream",
+            Browser.reconcileLive(raw, identified.copy(modified = raw.modified + 1L), strict = true).mime)
+    }
+
     @Test fun onlyACommittedUnchangedDirectoryUsesTheIndexedPageFastPath() = runBlocking {
         // These synthetic index rows have no physical counterparts. Seeing the requested
         // high-offset slice proves the directory stream was not used as a substitute.

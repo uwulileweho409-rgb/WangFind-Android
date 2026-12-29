@@ -155,7 +155,7 @@ class AccessibilityScreenTest {
             Scene("select", files.copy(selected = setOf(pdf.path))),
             Scene("error", files.copy(
                 roots = mapOf("/synthetic" to "存储卡"), items = emptyList(),
-                error = "存储位置不可用，请重新连接存储卡。", retry = true,
+                error = "存储位置不可用，请重新连接存储卡。", retryTicketId = 41L,
             )),
         )
         val matrix = captureOption("wfMatrix")

@@ -16,6 +16,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -30,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.wangfind.android.model.Action
+import com.wangfind.android.model.DirectoryTarget
 import com.wangfind.android.model.Page
 import com.wangfind.android.model.UiState
 
@@ -265,7 +267,9 @@ private fun Breadcrumbs(state: UiState, dispatch: (Action) -> Unit, show: (Panel
             }
         }
         if (!state.picking && state.directoryAvailable) {
-            Tool(Icons.Default.CreateNewFolder, "新建或导入") { show(Panel.New) }
+            key(state.directoryTarget) {
+                Tool(Icons.Default.CreateNewFolder, "新建或导入") { show(Panel.New(state.directoryTarget)) }
+            }
         }
     }
 }
@@ -297,21 +301,29 @@ internal fun TrailPicker(state: UiState, close: () -> Unit, dispatch: (Action) -
 @Composable
 internal fun PasteBar(state: UiState, dispatch: (Action) -> Unit, show: (Panel) -> Unit) {
     val count = state.clipboard
+    val request = Action.Paste(state)
     val colors = MaterialTheme.colorScheme
     Row(
         Modifier.fillMaxWidth().background(colors.secondaryContainer).padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Tool(Icons.Default.Close, "取消待处理操作") { dispatch(Action.ClearClipboard) }
+        key(request.clipboardRevision) {
+            Tool(Icons.Default.Close, "取消待处理操作") { dispatch(Action.ClearClipboard(request.clipboardRevision)) }
+        }
         Text(
             if (state.cut) "待移动 $count 项" else "待复制 $count 项",
             Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = colors.onSecondaryContainer,
         )
-        if (state.page == Page.FILES && state.directoryAvailable) {
-            Button(
-                onClick = { if (state.cut) show(Panel.Move(state.path, count)) else dispatch(Action.Paste) },
-                enabled = state.path.isNotEmpty() && state.job == null,
-            ) { Text("粘贴到这里") }
+        if (state.directoryAvailable && state.directoryTarget == null) {
+            Text("无法确认目标文件夹", style = MaterialTheme.typography.labelLarge, color = colors.onSecondaryContainer)
+        } else if (state.directoryAvailable) {
+            // Retire a press that began before the clipboard or destination changed.
+            key(request) {
+                Button(
+                    onClick = { if (request.cut) show(Panel.Move(request)) else dispatch(request) },
+                    enabled = state.path.isNotEmpty() && state.job == null,
+                ) { Text("粘贴到这里") }
+            }
         } else if (state.page == Page.FILES) {
             Text("请切换目录", style = MaterialTheme.typography.labelLarge, color = colors.onSecondaryContainer)
         } else {
@@ -322,13 +334,17 @@ internal fun PasteBar(state: UiState, dispatch: (Action) -> Unit, show: (Panel) 
 }
 
 @Composable
-internal fun ViewOptions(state: UiState, dispatch: (Action) -> Unit, ranges: () -> Unit) {
+internal fun ViewOptions(
+    state: UiState, target: DirectoryTarget?, dispatch: (Action) -> Unit, ranges: () -> Unit
+) {
     val canCreate = !state.picking && state.page == Page.FILES
     if (canCreate) {
         Option(Icons.Default.AddBox, "新建标签页") { dispatch(Action.AddTab) }
         Option(Icons.Default.ViewColumn, "双窗口", "并排浏览两个文件夹") { dispatch(Action.Dual) }
-        if (state.directoryAvailable) {
-            Option(Icons.Default.FileDownload, "从系统文件选择器导入") { dispatch(Action.Import) }
+        if (state.directoryAvailable && target != null && target == state.directoryTarget) {
+            Option(Icons.Default.FileDownload, "从系统文件选择器导入") { dispatch(Action.Import(target)) }
+        } else if (state.directoryAvailable && target != state.directoryTarget) {
+            Hint("导入目标已变化，请重新打开浏览选项")
         }
     }
     if (!state.picking) Option(Icons.Default.PendingActions, "任务管理") { dispatch(Action.Tasks) }

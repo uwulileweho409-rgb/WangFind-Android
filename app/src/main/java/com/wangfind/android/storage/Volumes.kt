@@ -9,10 +9,12 @@ import android.os.storage.StorageManager
 import android.system.Os
 import android.system.OsConstants
 import androidx.core.content.ContextCompat
+import com.wangfind.android.model.DirectoryTarget
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 
 data class Volume(val dir: File, val label: String, val mediaName: String) {
@@ -84,6 +86,11 @@ object Boundaries {
 
     /** Guard both UI reads and URI exports. A stored path is never proof of access. */
     fun checked(file: File, volumes: List<Volume>, allowRoot: Boolean = true): File {
+        checkedAttributes(file, volumes, allowRoot)
+        return file
+    }
+
+    internal fun checkedAttributes(file: File, volumes: List<Volume>, allowRoot: Boolean): BasicFileAttributes {
         val path = file.path
         val volume = volumes.filter { within(path, it.root) }.minByOrNull { it.root.length }
             ?: throw SecurityException()
@@ -104,10 +111,12 @@ object Boundaries {
                 if (Files.isSymbolicLink(p.toPath())) throw SecurityException()
             }
         }
-        if (file.canonicalPath != path || !Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-            throw IOException("路径已失效")
-        }
-        return file
+        if (file.canonicalPath != path) throw IOException("路径已失效")
+        // exists() conflates ENOENT with access and device failures. Keep the
+        // platform's typed error, without ever using its path as the UI text.
+        val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (attrs.isSymbolicLink) throw SecurityException()
+        return attrs
     }
 
     /** Avoid entering protected subtrees or special filesystem objects during enumeration. */
@@ -116,8 +125,34 @@ object Boundaries {
             (file.parent.equals(volume.root + "/Android", ignoreCase = true) &&
                 file.name.lowercase(Locale.ROOT) in setOf("data", "obb", "sandbox"))
 
-    fun stat(file: File): Facts? {
-        val attrs = Os.lstat(file.path)
+    fun stat(file: File): Facts? = facts(Os.lstat(file.path))
+
+    /** Reuse the listing's lstat. If it lacks an inode, require a verifiable NIO device/inode pair. */
+    internal fun directoryTarget(folder: File, volume: Volume, facts: Facts): DirectoryTarget? {
+        if (!facts.directory) return null
+        val key = facts.identity.ifBlank {
+            try {
+                val attributes = Files.readAttributes(
+                    folder.toPath(), "unix:dev,ino,isDirectory", LinkOption.NOFOLLOW_LINKS
+                )
+                val inode = (attributes["ino"] as? Number)?.toLong() ?: return null
+                val device = (attributes["dev"] as? Number)?.toLong() ?: return null
+                if (inode <= 0L || attributes["isDirectory"] != true) return null
+                "$device:$inode"
+            } catch (_: IOException) {
+                return null
+            } catch (_: SecurityException) {
+                return null
+            } catch (_: UnsupportedOperationException) {
+                return null
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+        }
+        return DirectoryTarget(folder.path, volume.root, volume.mediaName, key)
+    }
+
+    internal fun facts(attrs: android.system.StructStat): Facts? {
         val isDirectory = OsConstants.S_ISDIR(attrs.st_mode)
         if (!isDirectory && !OsConstants.S_ISREG(attrs.st_mode)) return null
         val key = if (attrs.st_ino > 0 && (isDirectory || attrs.st_nlink == 1L)) {

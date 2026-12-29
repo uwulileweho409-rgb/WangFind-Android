@@ -170,7 +170,8 @@ internal class OwnedTree(private val fs: SafeFiles, val root: Path) : Closeable 
 
     /** Check all names, not just the parent timestamp. Hash after progress callbacks. */
     fun verify(
-        task: OpTask, base: Path = root, original: Boolean = false, inventory: TreeInventory? = null
+        task: OpTask, base: Path = root, original: Boolean = false, inventory: TreeInventory? = null,
+        verifyInput: () -> Unit = {}
     ): BasicFileAttributes {
         val before = fs.check(base, internal = base == root).stat()
         val staged = if (base == root && before.isDirectory) TreeInventory(base) else null
@@ -201,6 +202,9 @@ internal class OwnedTree(private val fs: SafeFiles, val root: Path) : Closeable 
                 ensure(current.matches(resolve(base, claim.relative).stat()), "校验期间文件已变化")
             }
         }
+        // A large input directory can take time to verify. Do it after hashing output
+        // bytes but before the final check for changes to the staged tree.
+        verifyInput()
         if (staged != null) {
             ensure(fs.treeMetadata(base, task, internal = true) == staged.finish(),
                 "临时文件夹已变化，已停止写入，请核对后重试")
@@ -210,7 +214,7 @@ internal class OwnedTree(private val fs: SafeFiles, val root: Path) : Closeable 
     }
 
     /** No fall-through to recursive cleanup, even if a key is unavailable on this provider. */
-    fun erase(task: OpTask?, beforeDelete: () -> Unit = {}) {
+    fun erase(task: OpTask?, onRootDeleted: () -> Unit = {}, beforeDelete: () -> Unit = {}) {
         val temporary = root.fileName.toString() == "output" &&
             root.parent.fileName.toString().startsWith(WORK) && task == null
         val permanent = root.fileName.toString() == "data" &&
@@ -225,21 +229,36 @@ internal class OwnedTree(private val fs: SafeFiles, val root: Path) : Closeable 
             ensure(claim.key.isNotEmpty() && claim.matches(node.stat()), "对象已变化，停止清理")
             // Run the potentially blocking receipt and access callbacks before reading the
             // final digest. A writer may have preserved both the size and the timestamp.
+            // The live grant callback may block. Verify it before the receipt and
+            // digest, then once more after a long final content pass.
+            task?.commitCheck()
             beforeDelete()
             task?.check()
             ensure(claim.matches(resolve(root, claim.relative).stat()), "对象已变化，停止清理")
+            var finalStamp: java.nio.file.attribute.FileTime? = null
             if (claim.size >= 0L) {
+                // This extra detector never replaces the required second digest.
+                // Some weak providers lack the Unix view; ordinary dual-read safety
+                // remains in effect there. Once captured, a lost/changed value fails.
+                if (permanent) finalStamp = optionalChangeTime(node)
                 val digest = claim.digest ?: throw IOException("缺少内容校验，无法删除")
                 ensure(digest.contentEquals(reader.hash(node)), "文件内容已变化，请先还原并核对")
-                // Hashing a large file may take time. Confirm the very same bin slot and
-                // receipt pair still own it. This callback verifies the original receipt bytes.
+                // Hashing a large file may take time. Recheck the live grant, then
+                // the very same bin slot and both original receipt byte strings.
+                task?.commitCheck()
                 beforeDelete()
                 // The final receipt reads can block after the last hash checkpoint.
                 // Honour a pending stop or permission change before irreversible removal.
                 task?.check()
             }
             ensure(claim.matches(resolve(root, claim.relative).stat()), "对象已变化，停止清理")
+            if (finalStamp != null) ensure(finalStamp == preciseUnixChangeTime(
+                    resolve(root, claim.relative), singleLink = false), "文件内容已变化，请先还原并核对")
+            task?.check()
             Files.delete(node)
+            // A final progress callback may cancel after unlink. Publish completed
+            // payload removal before it can turn this into an incomplete UI result.
+            if (node == root) onRootDeleted()
             task?.advance(node.fileName.toString(), complete = true)
         }
     }

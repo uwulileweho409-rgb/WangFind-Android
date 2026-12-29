@@ -102,6 +102,61 @@ class MediaCatalogTest {
         assertEquals(setOf(download, File(volume.dir, "Android/media/app")), catalog.changedParents(volume, 0))
     }
 
+    @Test fun generationPagesFreezeUpperBoundAndResumeByIdWithoutDroppingParents() = runBlocking {
+        var calls = 0
+        val catalog = MediaCatalog { _, columns, options, _ ->
+            calls++
+            assertEquals(listOf("_id", "relative_path", "generation_added", "generation_modified"), columns.toList())
+            assertEquals("_id ASC", options.getString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER))
+            val keys = checkNotNull(options.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS))
+                .map { it.toLong() }
+            assertEquals(10L, keys[1])
+            assertEquals(100L, keys[2])
+            assertEquals(10L, keys[3])
+            assertEquals(100L, keys[4])
+            MatrixCursor(columns).apply {
+                for (id in (keys[0] + 1L)..100L) addRow(arrayOf<Any?>(id, "Folder$id/", 12L, 12L))
+            }
+        }
+        val start = MediaCursor("v1", 10L, 10L, 0L)
+        val first = checkNotNull(catalog.generationChanges(volume, start, MediaGeneration("v1", 100L)))
+        assertEquals(96, first.parents.size)
+        assertTrue(first.more)
+        assertEquals(MediaCursor("v1", 10L, 100L, 96L), first.checkpoint)
+        val second = checkNotNull(catalog.generationChanges(volume, first.checkpoint, MediaGeneration("v1", 105L)))
+        assertEquals(4, second.parents.size)
+        assertTrue(second.more) // changes after the frozen upper bound have their own window
+        assertEquals(MediaCursor("v1", 100L, 100L, 0L), second.checkpoint)
+        assertEquals(100, (first.parents + second.parents).size)
+        assertEquals(2, calls)
+    }
+
+    @Test fun generationResetAndMalformedCursorCannotSkipChangedRows() = runBlocking {
+        var args: List<String>? = null
+        val catalog = MediaCatalog { _, columns, options, _ ->
+            args = options.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS)?.toList()
+            MatrixCursor(columns).apply {
+                addRow(arrayOf<Any?>(7L, "Download/", 2L, 3L))
+                addRow(arrayOf<Any?>(6L, "Other/", 2L, 3L)) // provider ignored required ordering
+            }
+        }
+        val old = MediaCursor("old-db", 100L, 100L, 0L)
+        assertNull(catalog.generationChanges(volume, old, MediaGeneration("new-db", 9L)))
+        assertEquals(listOf("0", "0", "9", "0", "9"), args)
+        val empty = MediaCatalog { _, columns, _, _ -> MatrixCursor(columns) }
+        val page = checkNotNull(empty.generationChanges(volume, old, MediaGeneration("new-db", 9L)))
+        assertTrue(page.uncertainEmpty)
+        assertTrue(page.parents.isEmpty())
+    }
+
+    @Test fun generationWatermarkAvoidsQueryWhenNoProviderChange() = runBlocking {
+        val catalog = MediaCatalog { _, _, _, _ -> error("unchanged provider must not query") }
+        val cursor = MediaCursor("db", 9L, 9L, 0L)
+        val page = checkNotNull(catalog.generationChanges(volume, cursor, MediaGeneration("db", 9L)))
+        assertEquals(cursor, page.checkpoint)
+        assertFalse(page.more || page.uncertainEmpty)
+    }
+
     @Test fun revokedProviderPermissionLeavesFilesystemFallbackAvailable() = runBlocking {
         var calls = 0
         val catalog = MediaCatalog { _, _, _, _ ->

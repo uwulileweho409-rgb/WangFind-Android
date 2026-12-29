@@ -213,6 +213,109 @@ class IndexNativeTest {
         assertTrue(db.search("不存在", Sort.NEWEST, 60).isEmpty())
     }
 
+    @Test fun longNumericNameUsesCompleteFtsFallbackWithOtherPredicatesAndOffsets() = runBlocking {
+        val rows = List(5600) { i ->
+            val serial = i.toString().padStart(6, '0')
+            doc("researchreportfinalarchive-$serial.pdf", "serial:$i", 512L + i).copy(
+                modified = 10L + i,
+                hidden = i % 13 == 0,
+                pending = i % 17 == 0
+            )
+        }
+        val scan = db.begin(root, true)
+        db.upsert(scan, rows)
+        db.finishDirectory(scan, root)
+        db.finish(scan, true)
+        val target = rows[123] // Outside every initial newest-ordered probe.
+        val needle = target.name.removeSuffix(".pdf")
+        assertEquals(listOf(target.path), db.search(needle, Sort.NEWEST, 73).map { it.path })
+        for (sort in Sort.entries) {
+            val query = "$needle ext:pdf type:doc size:>512B path:researchreport"
+            assertEquals(listOf(target.path), db.search(query, sort, 73).map { it.path })
+            assertTrue(db.search(query, sort, 73, offset = 1).isEmpty())
+        }
+        assertTrue(db.search("researchreportfinalarchive-999999", Sort.NEWEST, 73).isEmpty())
+        assertTrue(db.search(rows[13].name, Sort.NEWEST, 73).isEmpty())
+        assertEquals(rows[13].path,
+            db.search(rows[13].name, Sort.NEWEST, 73, showHidden = true).single().path)
+        assertTrue(db.search(rows[17].name, Sort.NEWEST, 73).isEmpty())
+    }
+
+    @Test fun fullNumericPageWithStalePostingsKeepsTypeOrder() = runBlocking {
+        checkNumericPages(Sort.TYPE)
+    }
+
+    @Test fun fullNumericPageWithStalePostingsKeepsSparseNewestOrder() = runBlocking {
+        checkNumericPages(Sort.NEWEST)
+    }
+
+    private suspend fun checkNumericPages(sort: Sort) {
+        val query = "researchreportfinalarchive-071431"
+        val plan = SearchQuery.parse(query)
+        assertTrue(plan.numericGrams)
+        val matches = List(75) { i ->
+            doc("folder-$i/$query.pdf", "hit:$i").copy(modified = 100L + i)
+        }
+        // Push all real matches out of the newest-first 512-row prefix.
+        val unrelated = List(600) { i ->
+            doc("unrelated-$i.txt", "other:$i").copy(modified = 2_000L + i)
+        }
+        replace(*(matches + unrelated).toTypedArray())
+        val ids = listOf(matches.first(), matches.last()).map { checkNotNull(db.get(it.path)).id }
+        IndexDatabase(context, name).use { helper ->
+            val raw = helper.writableDatabase
+            for (id in ids) {
+                raw.execSQL("DELETE FROM grams WHERE docid=?", arrayOf(id))
+                raw.execSQL("INSERT INTO grams(docid,tokens) VALUES(?,?)",
+                    arrayOf(id, Grams.index("researchreportfinalarchive")))
+            }
+            // Two stale FTS rows leave exactly one full 73-result MATCH page.
+            raw.rawQuery("SELECT COUNT(*) FROM grams WHERE grams MATCH ?", arrayOf(plan.match)).use {
+                assertTrue(it.moveToFirst())
+                assertEquals(73, it.getInt(0))
+            }
+        }
+        val expected = (if (sort == Sort.NEWEST) matches.asReversed() else matches).map { it.path }
+        val first = db.search(query, sort, 73).map { it.path }
+        val second = db.search(query, sort, 73, offset = 72).map { it.path }
+        val displayed = first.take(72) + second
+        assertEquals(75, displayed.distinct().size)
+        assertEquals(expected.take(73), first)
+        assertEquals(expected.drop(72), second)
+        assertEquals(expected, displayed)
+        assertTrue(db.search(query, sort, 73, offset = 75).isEmpty())
+        assertEquals(listOf(matches.first().path), db.search("$query path:folder-0/", sort, 73).map { it.path })
+    }
+
+    @Test fun shortNumericPageRecoversMissingDigitPostingsAndNoFtsLegacyMetadata() = runBlocking {
+        val name = "复合金属氧化物电极实验记录（终稿）００１２３４.pdf"
+        val first = doc("lab/$name", "lab")
+        val second = doc("archive/$name", "archive")
+        replace(first, second)
+        val query = name.removeSuffix(".pdf")
+        assertTrue(SearchQuery.parse(query).numericGrams)
+        val expected = listOf(first.path, second.path)
+        assertEquals(expected, db.search(query, Sort.TYPE, 73).map { it.path })
+        val id = checkNotNull(db.get(second.path)).id
+        IndexDatabase(context, this@IndexNativeTest.name).use { helper ->
+            // Simulate a stale posting from a legacy/damaged derived index. The
+            // exact files.search_key remains intact and must recover both rows.
+            val raw = helper.writableDatabase
+            raw.execSQL("DELETE FROM grams WHERE docid=?", arrayOf(id))
+            raw.execSQL("INSERT INTO grams(docid,tokens) VALUES(?,?)",
+                arrayOf(id, Grams.index("复合金属氧化物电极实验记录")))
+        }
+        assertEquals(expected, db.search(query, Sort.TYPE, 73).map { it.path })
+        assertEquals(listOf(second.path), db.search(query, Sort.TYPE, 73, offset = 1).map { it.path })
+        db.close()
+        IndexDatabase(context, this@IndexNativeTest.name).use { helper ->
+            helper.writableDatabase.execSQL("DROP TRIGGER remove_grams")
+            helper.writableDatabase.execSQL("DROP TABLE grams")
+        }
+        open()
+        assertEquals(expected, db.search(query, Sort.TYPE, 73).map { it.path })
+    }
+
     @Test fun fullWidthPathsAndDirectoryVisibilityFollowMoves() = runBlocking {
         val top = doc(".hidden").copy(dir = true, hidden = true)
         val item = doc(".hidden/资料/论文（终稿）０３.pdf", "vol:8").copy(hidden = true)

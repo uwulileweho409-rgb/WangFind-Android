@@ -1,6 +1,7 @@
 package com.wangfind.android.ui
 
 import com.wangfind.android.model.Action
+import com.wangfind.android.model.DirectoryTarget
 import com.wangfind.android.model.Entry
 import com.wangfind.android.model.mayPurge
 import com.wangfind.android.model.Op
@@ -12,8 +13,11 @@ class ActionRulesTest {
     private val archive = Entry("/Download/课件.zip", "课件.zip", ext = "zip")
 
     @Test fun creationKeepsFileAndDirectorySeparate() {
-        assertEquals(Action.Create("测试", true), Panel.Name(Naming.DIRECTORY).toAction("测试"))
-        assertEquals(Action.Create("空文件", false), Panel.Name(Naming.FILE).toAction("空文件"))
+        val target = DirectoryTarget("/v/Download", "/v", "test", "4:8")
+        assertEquals(Action.Create("测试", true, target),
+            Panel.Name(Naming.DIRECTORY, target = target).toAction("测试"))
+        assertEquals(Action.Create("空文件", false, target),
+            Panel.Name(Naming.FILE, target = target).toAction("空文件"))
     }
 
     @Test fun archiveChoiceAppendsZipExactlyOnceAndAvoidsNamingAfterSourceZip() {

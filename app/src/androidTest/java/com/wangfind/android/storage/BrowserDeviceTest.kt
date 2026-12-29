@@ -7,6 +7,7 @@ import com.wangfind.android.model.Entry
 import com.wangfind.android.model.Sort
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.attribute.FileTime
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -47,7 +48,11 @@ class BrowserDeviceTest {
 
     @Test fun openingAnOldSelectionAfterReplacementFailsAndSavedLookupSeesTheCurrentObject() = runBlocking {
         val source = write("报告.pdf", "old")
-        val stamp = Files.getLastModifiedTime(source.toPath())
+        // Android 12 libcore writes file times to whole seconds here. Establish the
+        // same representable instant for both objects before taking the first snapshot.
+        val stamp = FileTime.fromMillis(1_704_067_200_000L)
+        Files.setLastModifiedTime(source.toPath(), stamp)
+        assertEquals(stamp, Files.getLastModifiedTime(source.toPath()))
         val before = requireNotNull(Boundaries.stat(source))
         assertTrue(before.identity.isNotEmpty())
         val old = Entry(
@@ -63,6 +68,7 @@ class BrowserDeviceTest {
         val replacement = write("报告.pdf", "new")
         Files.setLastModifiedTime(replacement.toPath(), stamp)
         val current = requireNotNull(Boundaries.stat(replacement))
+        assertEquals(stamp.toMillis(), before.modified)
         assertEquals(before.bytes, current.bytes)
         assertEquals(before.modified, current.modified)
         assertNotEquals(before.identity, current.identity)

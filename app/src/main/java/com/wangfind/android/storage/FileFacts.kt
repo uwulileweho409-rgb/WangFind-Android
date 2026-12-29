@@ -92,9 +92,57 @@ object FileFacts {
     fun noisy(parent: String): Boolean =
         parent.lowercase(Locale.ROOT).split('/').any { it in noiseDirs }
 
-    fun source(parent: String, owner: String?): Attribution {
-        val packageName = owner?.lowercase(Locale.ROOT)
-        knownOwners[packageName]?.let { return Attribution(it, "媒体库登记的写入应用", 95) }
+    // Only labels for installed, actually visible apps are supplied by a one-off platform
+    // query. Never query PackageManager, access other app files, or enumerate apps here.
+    @Volatile private var visibleAppLabels: Map<String, String> = emptyMap()
+
+    private val ownerPackageFormat = Regex("[a-z_][a-z0-9_]*(?:\\.[a-z_][a-z0-9_]*)*")
+    private const val ownerEvidencePrefix = "媒体库登记的写入应用（包名："
+    private const val ownerEvidenceSuffix = "）"
+
+    private fun ownerPackage(raw: String?): String? =
+        raw?.trim()?.lowercase(Locale.ROOT)?.takeIf {
+            it.length in 1..255 && (it == "android" || '.' in it) && ownerPackageFormat.matches(it)
+        }
+
+    /** Caller must supply only verified launcher-visible package labels. No I/O per file. */
+    fun replaceVisibleAppLabels(labels: Map<String, String>) {
+        val snapshot = LinkedHashMap<String, String>()
+        for ((owner, label) in labels) {
+            val key = ownerPackage(owner) ?: continue
+            val name = label.filterNot { it.isISOControl() }.trim().take(128)
+            if (name.isNotEmpty()) snapshot[key] = name
+        }
+        visibleAppLabels = java.util.Collections.unmodifiableMap(snapshot)
+    }
+
+    fun visibleAppLabelsSnapshot(): Map<String, String> = visibleAppLabels
+
+    private fun verifiedInheritedOwner(row: Entry): String? {
+        if (row.confidence < 90 || !row.evidence.startsWith(ownerEvidencePrefix) ||
+            !row.evidence.endsWith(ownerEvidenceSuffix)) return null
+        val raw = row.evidence.removePrefix(ownerEvidencePrefix).removeSuffix(ownerEvidenceSuffix)
+        // Accept only our exact canonical format, not a user-provided label containing a package.
+        return ownerPackage(raw)?.takeIf { it == raw }
+    }
+
+    private fun verifiedOwnerSource(
+        owner: String, rules: List<SourceRule>, appLabels: Map<String, String>
+    ): Attribution {
+        val label = SourceRules.matchPackage(owner, rules)?.source ?: knownOwners[owner] ?: appLabels[owner] ?: owner
+        // Persist the package independently of its display label. Renaming a rule or losing
+        // package visibility must not turn an authoritative observation into a path guess.
+        return Attribution(label, "$ownerEvidencePrefix$owner$ownerEvidenceSuffix", 95)
+    }
+
+    fun source(parent: String, owner: String?): Attribution =
+        source(parent, owner, if (SourceRules.registryReadable()) SourceRules.snapshot() else emptyList(), visibleAppLabelsSnapshot())
+
+    private fun source(
+        parent: String, owner: String?, rules: List<SourceRule>, appLabels: Map<String, String>
+    ): Attribution {
+        ownerPackage(owner)?.let { return verifiedOwnerSource(it, rules, appLabels) }
+        SourceRules.matchDirectory(parent, rules)?.let { return it }
         val parts = parent.lowercase(Locale.ROOT).split('/')
         for (part in parts.asReversed()) {
             (locations[part] ?: knownOwners[part])?.let {
@@ -105,9 +153,48 @@ object FileFacts {
         return Attribution("未知", "系统未提供可识别的来源", 0)
     }
 
+    private fun sourceForEntry(
+        parent: String, owner: String?, inherited: Entry?, rules: List<SourceRule>, appLabels: Map<String, String>
+    ): Attribution {
+        if (ownerPackage(owner) != null) return source(parent, owner, rules, appLabels)
+        if (inherited != null && inherited.confidence >= 90) {
+            verifiedInheritedOwner(inherited)?.let { return verifiedOwnerSource(it, rules, appLabels) }
+            // Old versions did not retain authoritative owner package IDs. A display name is
+            // not enough to recover the package: preserve the old observation until the actual
+            // MediaStore owner is available again.
+            return Attribution(inherited.source, inherited.evidence, inherited.confidence)
+        }
+        return source(parent, null, rules, appLabels)
+    }
+
+    /** Reclassify only attribution metadata; never alter identity, clocks, baseline, or visibility. */
+    fun reclassify(
+        entry: Entry, rules: List<SourceRule> = SourceRules.snapshot(),
+        appLabels: Map<String, String> = visibleAppLabelsSnapshot(),
+        registryReady: Boolean = SourceRules.registryReadable()
+    ): Entry {
+        if (!registryReady) return entry
+        if (entry.root.isBlank()) return entry
+        val root = entry.root.trimEnd('/')
+        val relative = if (root.isEmpty()) {
+            if (!entry.path.startsWith('/')) return entry
+            entry.path.removePrefix("/")
+        } else when {
+            entry.path == root -> ""
+            entry.path.startsWith("$root/") -> entry.path.removePrefix("$root/")
+            else -> return entry
+        }
+        val parent = relative.substringBeforeLast('/', "")
+        val result = sourceForEntry(parent, null, entry, rules, appLabels)
+        return entry.copy(source = result.source, evidence = result.reason, confidence = result.confidence)
+    }
+
     fun entry(
         file: File, root: String, dir: Boolean, bytes: Long, modified: Long, key: String,
-        now: Long, hint: MediaHint? = null, old: Entry? = null, settling: Boolean = false
+        now: Long, hint: MediaHint? = null, old: Entry? = null, settling: Boolean = false,
+        rules: List<SourceRule> = SourceRules.snapshot(),
+        appLabels: Map<String, String> = visibleAppLabelsSnapshot(),
+        registryReady: Boolean = SourceRules.registryReadable()
     ): Entry {
         val name = file.name
         // Ignore mount-point names (for example a test/storage mount below
@@ -118,9 +205,11 @@ object FileFacts {
         val ext = if (dir) "" else extension(name)
         val mime = if (dir) "vnd.android.document/directory" else mime(name, hint?.mime)
         val inherited = old?.takeIf { key.isNotBlank() && key == it.identity }
-        val source = if (hint?.owner == null && inherited != null && inherited.confidence >= 90) {
+        val source = if (!registryReady && inherited != null && inherited.path == file.path) {
+            // A failed registry read is not an instruction to erase an existing observation.
             Attribution(inherited.source, inherited.evidence, inherited.confidence)
-        } else source(parent, hint?.owner)
+        } else sourceForEntry(parent, hint?.owner, inherited,
+            if (registryReady) rules else emptyList(), appLabels)
         val added = hint?.added?.takeIf { it in 1..now + 60_000 } ?: inherited?.added ?: 0
         return Entry(
             path = file.path, name = name, dir = dir, size = if (dir) 0 else bytes,

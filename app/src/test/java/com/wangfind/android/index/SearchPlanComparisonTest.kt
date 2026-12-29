@@ -159,6 +159,9 @@ private class SearchPlanComparison(private val variant: SearchPlanVariant) {
                 if (attempt.observedRows != null) {
                     check(attempt.observedRows == physicalRows && attempt.blocked == blocked)
                 }
+                if (case.name == "absent") {
+                    check(attempt.sequentialLiteral == "nosuchname941") { "Missing exact serial fallback" }
+                }
                 check(attempt.fullRead == (attempt.route == "full" || attempt.route == "retry")) {
                     "Incorrect fallback in ${case.name}, route=${attempt.route}"
                 }

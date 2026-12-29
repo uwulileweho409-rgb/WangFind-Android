@@ -2,6 +2,7 @@ package com.wangfind.android.storage
 
 import android.app.Application
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
 import java.util.UUID
@@ -49,6 +50,48 @@ class DirectoryBookUpgradeTest {
             book.invalidateInterrupted(root)
             assertEquals(listOf(partial), book.unconfirmed(root))
             assertTrue(book.current(root, retained, 42))
+        }
+    }
+
+    @Test fun readOnlyLegacyV2PageReturnsScopedCheckpointsWithoutOptionalProofTable() {
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { db ->
+            db.execSQL("""CREATE TABLE directories (
+                path TEXT PRIMARY KEY, root TEXT NOT NULL, stamp INTEGER NOT NULL DEFAULT 0,
+                checked INTEGER NOT NULL DEFAULT 0, staging INTEGER NOT NULL DEFAULT 0, reopened TEXT
+            )""")
+            db.execSQL("INSERT INTO directories VALUES (?,?,42,123,0,NULL)", arrayOf(retained.path, root))
+            db.execSQL("INSERT INTO directories VALUES (?,?,43,124,9,NULL)", arrayOf(partial.path, root))
+            db.execSQL("INSERT INTO directories VALUES (?,?,42,123,0,NULL)", arrayOf("/other/private", "/other"))
+            db.version = 2
+        }
+        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            assertTrue(db.isReadOnly)
+            DirectoryBook(context, name).use { book ->
+                val page = book.readPage(db, root, "")
+                assertEquals(listOf(partial.path, retained.path).sorted(), page.map { it.path })
+                assertTrue(page.all { it.proof == null })
+                assertTrue(page.first { it.path == partial.path }.staged)
+                assertFalse(page.first { it.path == retained.path }.staged)
+                assertTrue(book.readPage(db, root, page.last().path).isEmpty())
+            }
+        }
+    }
+
+    @Test fun directoryProofIsVisibleOnlyAfterTheCorrespondingCommit() {
+        DirectoryBook(context, name).use { book ->
+            book.stage(root, partial, 42L, 123L, 1L, proof = "first")
+            assertNull(book.page(root, "").single().proof)
+            book.commit(root, 1L)
+            assertEquals("first", book.page(root, "").single().proof)
+            book.stage(root, partial, 42L, 125L, 2L, proof = "second")
+            assertNull(book.page(root, "").single().proof)
+            book.invalidateInterrupted(root)
+            assertNull(book.page(root, "").single().proof)
+            book.stage(root, partial, 42L, 126L, 3L, proof = "third")
+            book.commit(root, 3L)
+            assertEquals("third", book.page(root, "").single().proof)
+            book.forget(partial.path)
+            assertTrue(book.page(root, "").isEmpty())
         }
     }
 

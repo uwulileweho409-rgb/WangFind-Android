@@ -13,10 +13,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** Bind a read-only surface to one grant. Install after setContent, before its first frame. */
-internal fun ComponentActivity.watchPreviewAccess(setActive: (Boolean) -> Unit) {
+internal fun ComponentActivity.watchPreviewAccess(target: PreviewTarget?, setActive: (Boolean) -> Unit) {
     val app = application as WangFind
     val changes = app.storageGrants.generation
-    val bound = changes.value
+    // A missing target can show an error, but cannot open any file.
+    val bound = target?.generation ?: changes.value
     val content = requireNotNull(findViewById<View>(android.R.id.content))
     if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
     var addedSecure = false

@@ -1,8 +1,6 @@
 package com.wangfind.android
 
 import android.app.AppOpsManager
-import android.database.Cursor
-import android.database.sqlite.SQLiteDatabase
 import android.os.CancellationSignal
 import android.os.Environment
 import android.os.Looper
@@ -10,7 +8,6 @@ import android.os.Process
 import android.os.storage.StorageManager
 import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
-import com.wangfind.android.index.PrefixDatabaseCall
 import com.wangfind.android.model.Action
 import com.wangfind.android.model.Page
 import com.wangfind.android.model.Sort
@@ -23,6 +20,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.*
@@ -34,43 +32,13 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.Implementation
-import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
-import org.robolectric.annotation.ReflectorObject
 import org.robolectric.annotation.SQLiteMode
 import org.robolectric.shadows.ShadowEnvironment
 import org.robolectric.shadows.StorageVolumeBuilder
 
-/** Pause only the alternate directory's real SQLite page, after its snapshot was read. */
-@Implements(SQLiteDatabase::class)
-class AlternatePageDatabase {
-    @field:ReflectorObject private lateinit var database: PrefixDatabaseCall
-
-    @Implementation
-    protected fun rawQuery(sql: String, args: Array<String>?, signal: CancellationSignal?): Cursor {
-        val cursor = database.rawQuery(sql, args, signal)
-        val watch = observe
-        if (watch != null && signal != null && args != null && args.size >= 3 &&
-            " FROM files WHERE " in sql && " AND parent=?" in sql && sql.endsWith(" LIMIT ? OFFSET ?")) {
-            try {
-                cursor.count
-                watch(args[args.lastIndex - 2], signal, args.last().toInt())
-            } catch (e: Throwable) {
-                cursor.close()
-                throw e
-            }
-        }
-        return cursor
-    }
-
-    companion object {
-        @Volatile internal var observe: ((String, CancellationSignal, Int) -> Unit)? = null
-    }
-}
-
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [31], application = WangFind::class, shadows = [AlternatePageDatabase::class])
+@Config(sdk = [31], application = WangFind::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class MainModelAlternateTest {
@@ -83,6 +51,7 @@ class MainModelAlternateTest {
     private lateinit var folder: File
     private lateinit var other: File
     private val release = CountDownLatch(1)
+    @Volatile private var observeNative: ((String, CancellationSignal, Int) -> Unit)? = null
 
     @Before fun prepare() {
         val root = files.newFolder("synthetic").canonicalFile
@@ -103,7 +72,20 @@ class MainModelAlternateTest {
         )
         grant(AppOpsManager.MODE_ALLOWED)
         runBlocking { withTimeout(20_000) { app.sync.deferred() } }
-        model = MainModel(app)
+        model = MainModel(app, DirectoryReadObserver { folder, offset ->
+            observeNative?.let { watch ->
+                suspendCancellableCoroutine<Unit> { continuation ->
+                    val signal = CancellationSignal()
+                    continuation.invokeOnCancellation { signal.cancel() }
+                    try {
+                        watch(folder.path, signal, offset)
+                        if (continuation.isActive) continuation.resumeWith(Result.success(Unit))
+                    } catch (t: Throwable) {
+                        if (continuation.isActive) continuation.resumeWith(Result.failure(t))
+                    }
+                }
+            }
+        })
         model.configure(false, false, emptyList())
         await("volume") { ui.granted && ui.path == root.path && !ui.loading }
         model.act(Action.Go(Page.FILES))
@@ -114,7 +96,7 @@ class MainModelAlternateTest {
     }
 
     @After fun dispose() {
-        AlternatePageDatabase.observe = null
+        observeNative = null
         release.countDown()
         if (::model.isInitialized) {
             val job = model.viewModelScope.coroutineContext.job
@@ -159,8 +141,10 @@ class MainModelAlternateTest {
     private fun holdAppend(): CancellationSignal {
         val started = CountDownLatch(1)
         lateinit var held: CancellationSignal
-        AlternatePageDatabase.observe = { parent, signal, offset ->
-            if (parent == folder.path && offset == 72) {
+        observeNative = { parent, signal, offset ->
+            // A normal append delivers a new coherent prefix, not a stale
+            // SQLite OFFSET page. Pause that real native snapshot.
+            if (parent == folder.path && offset == 0) {
                 held = signal
                 started.countDown()
                 check(release.await(45, TimeUnit.SECONDS))
@@ -168,9 +152,9 @@ class MainModelAlternateTest {
         }
         model.loadOther(true)
         main.idle()
-        assertTrue("alternate page reached SQLite", started.await(15, TimeUnit.SECONDS))
+        assertTrue("alternate native page reached delivery barrier", started.await(15, TimeUnit.SECONDS))
         assertTrue(pane.loading && pane.neighbors.size == 72)
-        AlternatePageDatabase.observe = null
+        observeNative = null
         return held
     }
 
@@ -206,25 +190,34 @@ class MainModelAlternateTest {
         assertEquals(other.path, File(pane.neighbors.single().path).parent)
     }
 
-    @Test fun samePathVolumeCycleAllowsRetryAndACompleteSecondPage() {
+    @Test fun sqliteRootCycleCannotBlockAnAuthorizedLiveDirectory() {
         val primary = ui.items
         val signal = holdAppend()
         runBlocking {
+            // This changes only index access, not actual mounted volumes or grants.
+            // Native directory browsing must no longer be cancelled by it.
             app.index.setRoots(emptySet())
-            assertTrue(signal.isCanceled)
+            assertFalse(signal.isCanceled)
             app.index.setRoots(ui.roots.keys.toSet())
         }
         release.countDown()
-        await("retired snapshot") { !pane.loading && pane.error != null }
-        assertTrue(pane.neighbors.isEmpty() && !pane.nextPage)
-        assertEquals(primary, ui.items)
-        model.loadOther()
-        assertReplacing()
-        firstPage()
-        model.loadOther(true)
-        await("all rows") { !pane.loading && !pane.nextPage && pane.neighbors.size == 80 }
+        await("all rows after an independent index cycle") {
+            !pane.loading && !pane.nextPage && pane.neighbors.size == 80
+        }
         assertEquals(80, pane.neighbors.distinctBy { it.path }.size)
+        assertEquals(primary, ui.items)
         assertNull(pane.error)
+    }
+
+    @Test fun anActuallyOfflineVolumeRetiresTheNativePage() {
+        holdAppend()
+        val storage = shadowOf(requireNotNull(app.getSystemService(StorageManager::class.java)))
+        storage.resetStorageVolumeList()
+        release.countDown()
+        await("retired native page on volume loss") {
+            !pane.dual || !pane.loading && pane.error != null
+        }
+        assertTrue(pane.neighbors.isEmpty() && !pane.nextPage)
     }
 
     @Test fun closingWhileAppendingCannotReopenOrPublishAnError() {
@@ -287,12 +280,27 @@ class MainModelAlternateTest {
         assertRemainingFiles()
     }
 
-    @Test fun aRevisionWhileAppendingKeepsTheWindowWithoutMixingGenerations() {
+    @Test fun anUnrelatedRevisionDoesNotRereadAnOutstandingNativePrefix() {
         val signal = holdAppend()
-        retireFirstFile()
+        val before = app.sync.revision.value
+        runBlocking { withTimeout(20_000) { app.sync.deferred() } }
+        assertTrue(app.sync.revision.value > before)
+        main.idleFor(180, TimeUnit.MILLISECONDS)
         assertFalse(signal.isCanceled)
         release.countDown()
-        assertRemainingFiles()
+        await("unchanged native prefix") { !pane.loading && !pane.nextPage && pane.neighbors.size == 80 }
+        assertEquals((0..79).map { "row-" + it.toString().padStart(3, '0') + ".txt" },
+            pane.neighbors.map { it.name })
+    }
+
+    @Test fun aMissedNativeEventIsRecoveredByTheNextExplicitRead() {
+        val signal = holdAppend()
+        retireFirstFile()
+        // There is deliberately no real FileObserver in this paused host
+        // scenario. An unrelated index revision cannot retire the native page.
+        assertFalse(signal.isCanceled)
+        release.countDown()
+        await("old snapshot completes before explicit local read") { !pane.loading }
         model.loadOther()
         assertRemainingFiles()
     }

@@ -6,6 +6,7 @@ import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util.Locale
 import java.util.concurrent.CancellationException
 
@@ -36,13 +37,42 @@ class FileOps(
     /** Receives only committed regular files, never tentative staging or rollback paths. */
     internal fun onPublished(listener: (File, BasicFileAttributes) -> Unit) = apply { fs.listener = listener }
 
-    private fun task() = OpTask(progress, cancelled).also { it.check() }
+    private var commitAuthorization: () -> Unit = {}
+    internal fun onCommitCheck(validate: () -> Unit) = apply { commitAuthorization = validate }
+    internal fun onSourceTreeCheck(check: (String, String) -> Unit) = apply { fs.sourceTreeCheck = check }
+    internal fun onGroupCheck(check: (File, BasicFileAttributes) -> Unit) = apply { fs.groupCheck = check }
+
+    // The grant query can block while a child arrives. A long walk can in turn
+    // outlive the grant on devices without permission change notifications.
+    private fun checkMoveCommit(source: Path, before: BasicFileAttributes, job: OpTask) {
+        val compare = fs.sourceTreeCheck
+        if (!before.isDirectory || compare == null) return job.commitCheck()
+        DirectoryChecks(fs).use {
+            job.commitCheck()
+            compare(source.toString(), it.metadata(source, job, requireStable = false))
+            job.commitCheck()
+            it.verify(job)
+        }
+        job.check()
+    }
+
+    private fun task() = OpTask(progress, cancelled)
+        .withCommitCheck(commitAuthorization).also { it.check() }
     private fun <T> write(operation: (OpTask) -> T): T = synchronized(writeLock) { operation(task()) }
 
-    fun checked(file: File): File = fs.existing(file).toFile()
+    // Reuse the writer monitor for the queue's final binding and the operation it protects.
+    // Keep the callback synchronous. No provider open, prompt, index update or coroutine wait.
+    internal fun <T> serialized(action: () -> T): T = write { action() }
 
-    fun create(parent: File, name: String, directory: Boolean): File = write {
+    fun checked(file: File): File = fs.existing(file).toFile()
+    internal fun sourceMetadata(folder: File) = fs.treeMetadata(fs.source(folder), task(), requireStable = false)
+
+    fun create(parent: File, name: String, directory: Boolean): File = write { job ->
         val target = fs.target(parent, name)
+        val expected = fs.parentOf(target)
+        job.commitCheck()
+        fs.requireParent(target, expected)
+        job.check()
         if (directory) Files.createDirectory(target) else {
             Files.createFile(target)
             fs.announce(target)
@@ -62,7 +92,7 @@ class FileOps(
             val target = fs.target(from.parent.toFile(), name)
             parents.getOrPut(from.parent) { fs.parentOf(target) }
             ensure(names.add(from.parent to name.lowercase(Locale.ROOT)), "有多个文件使用相同的新名称")
-            Triple(from, target, from.stat())
+            Triple(from, target, fs.groupAttributes(from))
         }
         val sources = changes.map { it.first }.toSet()
         for ((path, _) in changes) {
@@ -75,21 +105,29 @@ class FileOps(
         val done = mutableListOf<Triple<Path, Path, BasicFileAttributes>>()
         try {
             for (change in changes) {
-                job.check()
                 val (source, target, before) = change
+                checkMoveCommit(source, before, job)
                 fs.publish(fs.source(source.toFile()), target, before, parents.getValue(source.parent))
                 done.add(change)
                 job.advance(target.fileName.toString(), complete = true)
             }
         } catch (e: Exception) {
+            var incomplete = 0
             for ((from, to, before) in done.asReversed()) {
                 try {
+                    // A user cancellation still allows safe rollback. A lost storage
+                    // grant does not. Check the live grant separately from cancellation.
+                    commitAuthorization()
                     val current = fs.source(to.toFile())
                     fs.publish(current, from, before, parents.getValue(from.parent))
                 } catch (rollback: Exception) {
-                    e.addSuppressed(rollback)
+                    incomplete++
+                    if (rollback !== e) e.addSuppressed(rollback)
                 }
             }
+            if (incomplete > 0) throw IOException(
+                "批量改名中断，有 $incomplete 项未能恢复原名，请核对原文件夹", e
+            )
             throw e
         }
         // Delay all notifications until the entire rename has passed its rollback window.
@@ -103,7 +141,13 @@ class FileOps(
     fun move(source: File, destination: File, newName: String = source.name): File =
         transfer(source, destination, newName, moving = true)
 
-    private fun transfer(source: File, destination: File, name: String, moving: Boolean): File =
+    /** Only a move that actually retired its source into a recovery slot has a receipt. */
+    internal fun move(source: File, destination: File, newName: String, onReceipt: (TrashEntry) -> Unit): File =
+        transfer(source, destination, newName, moving = true, onReceipt = onReceipt)
+
+    private fun transfer(
+        source: File, destination: File, name: String, moving: Boolean, onReceipt: ((TrashEntry) -> Unit)? = null
+    ): File =
         write { job ->
             val from = fs.source(source)
             val target = fs.target(destination, name)
@@ -112,32 +156,43 @@ class FileOps(
             val origin = fs.parentOf(from)
             val parent = fs.parentOf(target)
             if (moving && fs.sameVolume(from, target.parent)) {
-                job.check()
+                checkMoveCommit(from, before, job)
                 fs.requireParent(from, origin)
                 fs.publish(fs.source(source), target, before, parent)
                 fs.announce(target, before)
                 return@write target.toFile()
             }
-            val inventory = if (moving) TreeInventory(from) else null
+            val inventory = if (moving || before.isDirectory && fs.sourceTreeCheck != null) TreeInventory(from) else null
+            var selected: String? = null
             fs.stage(target, job, parent = parent, afterPublish = { tree ->
                 if (moving) {
                     try {
                         ensure(before.matches(fs.check(from).stat()), "已完成复制，原文件已变化并保留")
-                        val selected = inventory?.finish()
-                        trashBox.put(from, job, selected) {
-                            // Recheck both sides, including an equal-length edit with a restored mtime.
-                            tree.verify(job, from, original = true)
-                            val published = if (before.isDirectory) TreeInventory(target) else null
-                            tree.verify(job, target, inventory = published)
+                        val published = if (before.isDirectory) TreeInventory(target) else null
+                        lateinit var verified: BasicFileAttributes
+                        var changeTime: FileTime? = null
+                        val receipt = trashBox.put(from, job, selected, verifyPublishedTree = { directories ->
                             if (published != null) {
-                                // Hashing the last file can take minutes. Recheck both trees for
-                                // late arrivals and replacements, which need not touch either root.
-                                ensure(fs.treeMetadata(from, job) == selected, "源目录已变化，已保留原文件")
-                                ensure(fs.treeMetadata(target, job) == published.finish(), "目标目录已变化，已保留原文件")
+                                ensure(directories.metadata(target, job) == published.finish(), "目标目录已变化，已保留原文件")
                             }
+                        }, verifyDestination = {
+                            // Compare the object returned by the content check. Never
+                            // adopt a replacement by taking a fresh baseline after a query.
                             fs.requireParent(target, parent)
                             fs.requireParent(from, origin)
+                            val current = fs.check(target)
+                            ensure(verified.matches(current.stat()), "已复制的目标已变化，已保留原文件")
+                            changeTime?.let {
+                                ensure(it == preciseUnixChangeTime(current, singleLink = false),
+                                    "已复制的目标已变化，已保留原文件")
+                            }
+                        }) {
+                            // Recheck both sides, including an equal-length edit with a restored mtime.
+                            tree.verify(job, from, original = true)
+                            verified = tree.verify(job, target, inventory = published)
+                            if (verified.isRegularFile) changeTime = optionalChangeTime(target)
                         }
+                        onReceipt?.invoke(receipt)
                     } catch (stop: CancellationException) {
                         throw PublishedMoveCancellation(target.toFile(), stop)
                     } catch (failure: Exception) {
@@ -164,6 +219,8 @@ class FileOps(
                         ensure(attr.matches(fs.check(sourcePath).stat()), "源文件已变化，已停止复制")
                     }
                 }
+                selected = inventory?.finish()
+                if (before.isDirectory) fs.sourceTreeCheck?.invoke(from.toString(), requireNotNull(selected))
                 // Metadata alone cannot detect an in-place edit with a restored timestamp.
                 // Copies, just like moves, must not publish bytes from two different revisions.
                 tree.verify(job, from, original = true)
@@ -204,10 +261,27 @@ class FileOps(
 
     fun trash(source: File): TrashEntry = write { trashBox.put(fs.source(source), it) }
     fun listTrash(): List<TrashEntry> = trashBox.list(task())
+    internal fun restoreMetadata(id: String, payload: String?): String =
+        write { trashBox.restoreMetadata(id, payload, it) }
     fun restore(id: String, newName: String? = null, destination: File? = null): File =
         write { trashBox.restore(id, newName, destination, it) }
+    internal fun restore(id: String, newName: String?, destination: File?, onCommitted: (File) -> Unit): File =
+        write { trashBox.restore(id, newName, destination, it, onCommitted) }
+    internal fun restoreConfirmed(
+        id: String, name: String?, destination: File,
+        checkSelection: (TrashEntry) -> Unit, checkDirectory: ((String) -> Unit)? = null,
+        onCommitted: (File) -> Unit
+    ): File = write { trashBox.restore(id, name, destination, it, onCommitted, checkSelection, checkDirectory) }
     internal fun preflightPurge(id: String): TrashEntry = write { trashBox.preflightPurge(id, it) }
     fun purge(id: String) = write { trashBox.purge(id, it) }
+    internal fun purge(id: String, readChangeTime: (Path) -> FileTime?) =
+        write { trashBox.purge(id, it, readChangeTime) }
+    internal fun purge(id: String, readChangeTime: (Path) -> FileTime?, onCommitted: () -> Unit) =
+        write { trashBox.purge(id, it, readChangeTime, onCommitted) }
+    internal fun purgeConfirmed(
+        id: String, readChangeTime: (Path) -> FileTime?,
+        checkSelection: (TrashEntry) -> Unit, onCommitted: () -> Unit
+    ) = write { trashBox.purgeConfirmed(id, it, readChangeTime, checkSelection, onCommitted) }
     fun size(source: File): Long = fs.visibleSize(fs.existing(source), task())
 
     fun zip(sources: List<File>, destination: File, name: String): File =

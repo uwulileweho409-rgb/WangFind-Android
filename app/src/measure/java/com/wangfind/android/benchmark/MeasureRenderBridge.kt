@@ -12,6 +12,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.annotation.Keep
 import com.wangfind.android.index.FileIndex
 import com.wangfind.android.index.IndexDatabase
+import com.wangfind.android.index.SearchQuery
+import com.wangfind.android.model.Sort
 import com.wangfind.android.index.syntheticIndexEntry
 import com.wangfind.android.storage.DirectoryBook
 import com.wangfind.android.storage.Volume
@@ -152,6 +154,33 @@ class MeasureRenderBridge(private val context: Context, args: Bundle, private va
             putString("firstStem", sample.firstStem)
             putInt("rows", sample.rows)
             metrics.forEach { (key, value) -> putLong(key, value) }
+        }
+    }
+
+    // Run after every UI series so these extra reads do not prime the render
+    // benchmark. This is the real FileIndex engine, not a frame measurement.
+    fun numericSearch(repeats: Int): Array<String> = runBlocking {
+        check(current == null && repeats in 1..100)
+        val hit = syntheticIndexEntry(volume.root, 131)
+        val queries = listOf(hit.name.substringBeforeLast('.'), "Document_987654")
+        check(queries.all { SearchQuery.parse(it).numericGrams })
+        val timings = Array(2) { LongArray(repeats) }
+        for (round in -2 until repeats) {
+            repeat(2) { turn ->
+                val kind = (round + turn) and 1
+                val start = tick()
+                val rows = index.search(queries[kind], Sort.NEWEST, 73)
+                val duration = tick() - start
+                if (kind == 0) check(rows.single().path == hit.path) else check(rows.isEmpty())
+                if (round >= 0) timings[kind][round] = duration
+            }
+        }
+        Array(2) { kind ->
+            val series = timings[kind]
+            check(series.all { it > 0 })
+            val ordered = series.sorted()
+            "n=$n hits=${1 - kind} warmups=2 samples=$repeats p50_ns=${ordered[(repeats - 1) / 2]} " +
+                "p95_ns=${ordered[(95 * repeats - 1) / 100]} pss_kib=${Debug.getPss()} ns=${series.joinToString(",")}"
         }
     }
 

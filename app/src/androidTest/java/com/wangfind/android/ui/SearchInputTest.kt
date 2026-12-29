@@ -3,6 +3,8 @@ package com.wangfind.android.ui
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
@@ -97,19 +99,33 @@ class SearchInputTest {
             RenderViewport(Viewport(393, 786)) { WangFindApp(scene) { sent += it } }
         }
         compose.onNodeWithText(old.name).assertIsDisplayed()
+        val oldClick = checkNotNull(compose.onNodeWithText(old.name)
+            .fetchSemanticsNode().config[SemanticsActions.OnClick].action)
         val baseline = controls()
         val clock = compose.mainClock
         clock.autoAdvance = false
         fun render(newState: UiState) {
-            compose.runOnUiThread { scene = newState }
+            compose.runOnUiThread {
+                scene = newState
+                // Publish this synthetic external write before ticking the paused
+                // clock. Neither schedule a second frame nor change the deadlines.
+                Snapshot.sendApplyNotifications()
+            }
             clock.advanceTimeByFrame()
             compose.waitForIdle()
+            val field = compose.onNodeWithContentDescription("搜索文件").fetchSemanticsNode()
+            assertEquals("The requested query must be drawn on the first frame", newState.query,
+                field.config[SemanticsProperties.EditableText].text)
         }
         try {
             for (query in listOf("by", "bys", "bysj", "毕", "毕业", "g", "概", "概率")) {
                 render(initial.copy(query = query, loading = true))
                 assertStable(baseline)
                 noPreviousResult()
+                compose.runOnUiThread {
+                    oldClick()
+                    assertTrue("A retired row delivered an action", sent.isEmpty())
+                }
                 compose.onNodeWithText("正在搜索").assertDoesNotExist()
                 compose.onNodeWithText("正在加载").assertDoesNotExist()
                 compose.onNodeWithText("搜索中").assertDoesNotExist()

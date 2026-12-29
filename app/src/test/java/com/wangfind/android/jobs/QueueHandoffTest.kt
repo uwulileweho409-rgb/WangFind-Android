@@ -20,6 +20,7 @@ import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -63,6 +64,9 @@ class QueueHandoffTest {
         )
         authorize(AppOpsManager.MODE_ALLOWED)
         assertEquals(root, Volumes.list(app).single().dir)
+        // Like the foreground storage owner, publish only the granted synthetic
+        // volume. A readiness query opens SQLite but does not grant relocation.
+        runBlocking { app.index.setRoots(setOf(root.path)) }
         // Open the real index and check its initial state before timing a queue handoff.
         // A first conflict schedules reconciliation, which can otherwise race SQLite startup.
         assertFalse(app.index.hasWaitingChild(root.path))
@@ -190,6 +194,78 @@ class QueueHandoffTest {
         assertEquals(setOf(name, "approved.txt"), destination.list()!!.toSet())
     }
 
+    @Test fun firstPhysicalMoveNotificationArrivesWhileSecondItemWaitsForConflict() = runBlocking {
+        val sourceA = source("first-move")
+        val sourceB = source("second-move")
+        val b = entry(sourceB)
+        // Different destination names keep the first move genuinely successful.
+        val moved = File(root, "first-move.txt")
+        Files.move(sourceA.toPath(), moved.toPath())
+        val original = entry(moved)
+        File(destination, sourceB.name).writeText("occupied")
+        val batch = app.index.begin(root.path, full = false)
+        app.index.upsert(batch, listOf(original, b))
+        app.index.finish(batch, true)
+        val indexed = requireNotNull(app.index.get(moved.path))
+        val event = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) { queue.commits.first() }
+        }
+        try {
+            assertTrue(queue.submit(Command.Files(Op.CUT, listOf(original, b), destination = destination)))
+            val waiting = prompt()
+            val committed = event.await()
+            assertEquals(Op.CUT, committed.op)
+            assertEquals(original, committed.removed)
+            assertTrue(destination in committed.parents)
+            assertTrue(root in committed.parents)
+            assertTrue(queue.isCurrentCommit(committed))
+            assertFalse(moved.exists())
+            assertEquals("selected-first-move", File(destination, moved.name).readText())
+            assertNull(app.index.get(moved.path))
+            assertEquals(indexed.id, requireNotNull(app.index.get(File(destination, moved.name).path)).id)
+            // The second item is still waiting; no batch-result refresh was needed.
+            assertTrue(sourceB.exists())
+            assertTrue(queue.rows.value.any { it.running })
+            assertTrue(queue.resolve(waiting, null))
+            finished()
+            assertTrue(sourceB.exists())
+            assertEquals("selected-second-move", sourceB.readText())
+            assertEquals("occupied", File(destination, sourceB.name).readText())
+            queue.invalidateAccess()
+            assertFalse(queue.isCurrentCommit(committed))
+        } finally {
+            event.cancel()
+        }
+    }
+
+    @Test fun trashEventIdentifiesCommittedSourceAndReceiptEvenWhenLaterEntryIsStale() = runBlocking {
+        val first = source("trash-first")
+        val second = source("trash-stale")
+        val a = entry(first)
+        val b = entry(second)
+        // This selected path disappeared independently before execution.
+        Files.move(second.toPath(), second.toPath().resolveSibling("replacement-name"))
+        val event = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) { queue.commits.first() }
+        }
+        val result = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) { queue.results.first() }
+        }
+        assertTrue(queue.submit(Command.Files(Op.TRASH, listOf(a, b))))
+        val committed = event.await()
+        assertEquals(Op.TRASH, committed.op)
+        assertEquals(a, committed.removed)
+        assertEquals(setOf(first.parentFile), committed.parents)
+        assertEquals(first.path, committed.added!!.evidence)
+        assertEquals(committed.added!!.path, committed.added!!.identity)
+        assertTrue(result.await().failed)
+        finished()
+        assertFalse(first.exists())
+        assertEquals("selected-trash-stale", File(second.parentFile, "replacement-name").readText())
+        val ops = FileOps(listOf(root), File(app.filesDir, "recovery"))
+        assertEquals("selected-trash-first", ops.restore(committed.added!!.path).readText())
+    }
+
     private suspend fun purge(entries: List<Entry>) = coroutineScope {
         val result = async(start = CoroutineStart.UNDISPATCHED) {
             withTimeout(15_000) { queue.results.first() }
@@ -232,6 +308,49 @@ class QueueHandoffTest {
 
     @Test fun aReceiptLostAfterListingStopsThePurgeBeforeTheFirstRemoval() =
         missingReceipt(afterListing = true)
+
+    @Test fun lostReceiptAfterFirstPurgeReportsTheIrreversiblePartialCommit() = runBlocking {
+        val receipts = File(app.filesDir, "recovery")
+        val ops = FileOps(listOf(root), receipts)
+        val first = ops.trash(source("first-commit"))
+        val second = ops.trash(source("still-recoverable"))
+        val bin = File(root, TRASH)
+        val firstSlot = File(bin, first.id)
+        val secondSlot = File(bin, second.id)
+        val shared = File(secondSlot, "origin.txt")
+        val before = shared.readBytes()
+        val held = temp.root.toPath().resolve("held-second-receipt")
+        val selection = listOf(first, second).map { Browser.trash(it) }
+        assertTrue(selection.mayPurge())
+        // Subscribe before submitting. Run inline at the first physical unlink, after
+        // preflight has verified both records and before the next slot can be opened.
+        val change = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) {
+                val committed = queue.commits.first()
+                assertEquals(Op.PURGE, committed.op)
+                assertEquals(selection.first(), committed.removed)
+                assertFalse(File(firstSlot, "data").exists())
+                assertTrue(File(firstSlot, "origin.txt").isFile)
+                Files.move(shared.toPath(), held)
+            }
+        }
+        val result = purge(selection)
+        change.await()
+        assertTrue(result.failed)
+        assertTrue(result.recover.isEmpty())
+        assertFalse(firstSlot.exists())
+        assertFalse(File(receipts, first.id + ".txt").exists())
+        assertArrayEquals(before, Files.readAllBytes(held))
+        assertArrayEquals(before, File(receipts, second.id + ".txt").readBytes())
+        assertEquals("selected-still-recoverable", File(secondSlot, "data").readText())
+        val remaining = ops.listTrash().single()
+        assertEquals(second.id, remaining.id)
+        assertFalse(remaining.receiptPairIntact)
+        assertEquals("selected-still-recoverable", ops.restore(remaining.id).readText())
+        assertEquals(result.message, queue.rows.value.single().status)
+        assertTrue(result.message, result.message.contains("已完成 1/2 项"))
+        assertTrue(result.message, result.message.contains("无法恢复"))
+    }
 
     @Test fun missingSharedReceiptProtectsRowsInTheBrowserAndPreviouslyApprovedQueue() = runBlocking {
         val ops = FileOps(listOf(root), File(app.filesDir, "recovery"))

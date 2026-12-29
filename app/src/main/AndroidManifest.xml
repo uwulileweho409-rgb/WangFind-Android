@@ -8,6 +8,15 @@
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" tools:ignore="ScopedStorage" />
 
+    <!-- Restrict source picker discovery to apps with a launcher activity. Manual package entry
+         remains available for other apps; no QUERY_ALL_PACKAGES permission is requested. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".WangFind"
         android:allowBackup="false"
