@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.wangfind.android.index.QueryComposer
 import com.wangfind.android.model.Action
 import com.wangfind.android.model.Entry
 import com.wangfind.android.model.Page
@@ -57,7 +58,8 @@ internal class SearchFrame {
 
     fun route(state: UiState, action: Action, send: (Action) -> Unit) {
         when (action) {
-            is Action.Search -> if (action.query.boundedSearch() != state.query) invalidate()
+            is Action.Search -> if (action.query.boundedSearch() != state.query ||
+                action.clearFilters && state.filter.active) invalidate()
             is Action.ApplyFilter -> if (action.filter != state.filter) invalidate()
             is Action.Order -> if (action.sort != state.sort) invalidate()
             Action.ToggleHidden -> invalidate()
@@ -115,7 +117,17 @@ internal fun SearchFilters(state: UiState, send: (Action) -> Unit, show: (Panel)
         state.filter, { send(Action.ApplyFilter(it)) }, { focus.clearFocus(); show(Panel.Filters) },
         search = true, sizeLabel = remember(state.query) { activeSizeLabel(state.query) },
         chooseSize = { focus.clearFocus(); show(Panel.Size) },
+        sourceLabels = emptyList(),
+        command = { field ->
+            focus.clearFocus()
+            val index = field?.let {
+                QueryComposer.prefix(state.query)?.takeIf { it.field == field }?.index
+                    ?: QueryComposer.parts(state.query).singleOrNull { it.field == field }?.index
+            }
+            show(Panel.Commands(field, index))
+        },
     )
+    QueryTokens(state, send) { focus.clearFocus(); show(it) }
 }
 
 @Composable

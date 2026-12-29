@@ -37,11 +37,14 @@ private val destinations = listOf(
     Destination(Page.STORAGE, "存储", Icons.Default.PieChart, Icons.Outlined.PieChart),
 )
 
+private val pickerDestinations = destinations.filterNot { it.page == Page.STORAGE }
+
 internal fun Page.isMain() = destinations.any { it.page == this }
 
 @Composable
-internal fun Navigation(page: Page, rail: Boolean, send: (Action) -> Unit) {
+internal fun Navigation(page: Page, rail: Boolean, picking: Boolean = false, send: (Action) -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val pages = if (picking) pickerDestinations else destinations
     val noInsets = WindowInsets(0, 0, 0, 0)
     if (rail) {
         NavigationRail(
@@ -51,7 +54,7 @@ internal fun Navigation(page: Page, rail: Boolean, send: (Action) -> Unit) {
                 Modifier.fillMaxHeight().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.Center,
             ) {
-                destinations.forEach { item ->
+                pages.forEach { item ->
                     val selected = page == item.page
                     NavigationRailItem(
                         selected = selected,
@@ -66,7 +69,7 @@ internal fun Navigation(page: Page, rail: Boolean, send: (Action) -> Unit) {
         NavigationBar(
             windowInsets = noInsets, containerColor = colors.surfaceContainerLow, tonalElevation = ElevationTokens.flat,
         ) {
-            destinations.forEach { item ->
+            pages.forEach { item ->
                 val selected = page == item.page
                 NavigationBarItem(
                     selected = selected,
@@ -169,6 +172,7 @@ private fun SelectionHeader(state: UiState, send: (Action) -> Unit, ranges: () -
     val multiple = !state.picking || state.canPickMany
     val range = state.requiresRangeChoice()
     val count = state.selected.size
+    val atLimit = state.picking && count >= state.selectionLimit
     val actionPadding = PaddingValues(SpacingTokens.xs)
     val actions: @Composable () -> Unit = {
         if (multiple) {
@@ -193,7 +197,8 @@ private fun SelectionHeader(state: UiState, send: (Action) -> Unit, ranges: () -
         val density = LocalDensity.current
         val glyph = with(density) { actionLabel.fontSize.toDp() }
         val controls = if (range) maxOf(64.dp, glyph * 4 + 8.dp) else maxOf(64.dp, glyph * 2 + 8.dp) * 2
-        val titleSpace = with(density) { title.fontSize.toDp() } * (3.7f + count.toString().length * .62f)
+        val titleSpace = with(density) { title.fontSize.toDp() } *
+            (3.7f + count.toString().length * .62f + if (atLimit) 2.4f else 0f)
         val stack = multiple && maxWidth - SpacingTokens.touch - controls < titleSpace
         Column(Modifier.fillMaxWidth()) {
             Row(
@@ -202,7 +207,8 @@ private fun SelectionHeader(state: UiState, send: (Action) -> Unit, ranges: () -
             ) {
                 Tool(Icons.Default.Close, "取消选择") { send(Action.Select(emptySet())) }
                 Column(Modifier.weight(1f)) {
-                    Text(AnnotatedString("已选 $count 项"), Modifier.fillMaxWidth(), style = title)
+                    val status = if (atLimit) "已选 $count/${state.selectionLimit} 项" else "已选 $count 项"
+                    Text(AnnotatedString(status), Modifier.fillMaxWidth(), style = title)
                     if (state.more) FlowRow(
                         modifier = Modifier.semantics(mergeDescendants = true) {},
                         horizontalArrangement = Arrangement.spacedBy(SpacingTokens.sm),

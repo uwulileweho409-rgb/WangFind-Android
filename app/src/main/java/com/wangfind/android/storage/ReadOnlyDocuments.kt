@@ -1,9 +1,12 @@
 package com.wangfind.android.storage
 
+import android.annotation.TargetApi
+import android.content.ContentResolver
 import android.content.Context
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
@@ -43,8 +46,12 @@ class ReadOnlyDocuments : DocumentsProvider() {
                     Root.COLUMN_SUMMARY to volume.label, Root.COLUMN_ICON to R.mipmap.ic_launcher,
                     Root.COLUMN_AVAILABLE_BYTES to volume.dir.usableSpace,
                     Root.COLUMN_MIME_TYPES to "*/*",
-                    Root.COLUMN_FLAGS to (Root.FLAG_LOCAL_ONLY or Root.FLAG_SUPPORTS_IS_CHILD)
-                ))
+                    Root.COLUMN_FLAGS to (Root.FLAG_LOCAL_ONLY or Root.FLAG_SUPPORTS_IS_CHILD or Root.FLAG_SUPPORTS_SEARCH)
+                ).let { columns ->
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        columns + (Root.COLUMN_QUERY_ARGS to DocumentSearch.supported.joinToString("\n"))
+                    } else columns
+                })
             } catch (_: Exception) {
                 // A volume may have disappeared since the storage manager snapshot.
             }
@@ -54,6 +61,51 @@ class ReadOnlyDocuments : DocumentsProvider() {
             return MatrixCursor(projection ?: ROOT_COLUMNS)
         }
         return rows
+    }
+
+    override fun querySearchDocuments(
+        rootId: String, query: String?, projection: Array<out String>?
+    ): Cursor = search(rootId, projection, query?.let { DocumentSearch(it) })
+
+    @TargetApi(29)
+    override fun querySearchDocuments(
+        rootId: String, projection: Array<out String>?, queryArgs: Bundle
+    ): Cursor = search(rootId, projection, DocumentSearch.from(queryArgs))
+
+    private fun search(
+        rootId: String, projection: Array<out String>?, request: DocumentSearch?
+    ): Cursor {
+        val start = generation
+        val cursor = MatrixCursor(projection ?: DOCUMENT_COLUMNS)
+        try {
+            // A valid subdirectory ID must never stand in for a volume root.
+            val roots = Volumes.list(app)
+            val folder = resolve(rootId, roots).file
+            val volume = roots.singleOrNull { it.dir == folder } ?: missing()
+            if (!authorized(start)) missing()
+            if (request == null) return cursor
+            val hits = request.find(app as WangFind, volume, start)
+            if (!authorized(start)) missing()
+            if (hits.isNotEmpty()) {
+                val ids = registry.issue(hits.map { DocumentRegistry.record(it.file.path, it.facts) })
+                hits.forEachIndexed { index, hit -> cursor.addDocument(hit.file, hit.facts, volume, ids[index]) }
+            }
+            cursor.extras = Bundle().apply {
+                putStringArray(ContentResolver.EXTRA_HONORED_ARGS, request.honored)
+            }
+            val current = Volumes.list(app).singleOrNull {
+                it.root == volume.root && it.mediaName == volume.mediaName
+            } ?: missing()
+            if (resolve(rootId, listOf(current)).file != folder || !authorized(start)) missing()
+            return cursor
+        } catch (cancelled: android.os.OperationCanceledException) {
+            cursor.close()
+            if (!authorized(start)) missing()
+            throw cancelled
+        } catch (_: Exception) {
+            cursor.close()
+            missing()
+        }
     }
 
     override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
@@ -222,7 +274,7 @@ class ReadOnlyDocuments : DocumentsProvider() {
         private val ROOT_COLUMNS = arrayOf(
             Root.COLUMN_ROOT_ID, Root.COLUMN_DOCUMENT_ID, Root.COLUMN_TITLE, Root.COLUMN_SUMMARY,
             Root.COLUMN_AVAILABLE_BYTES, Root.COLUMN_MIME_TYPES, Root.COLUMN_FLAGS, Root.COLUMN_ICON
-        )
+        ).let { if (Build.VERSION.SDK_INT >= 29) it + Root.COLUMN_QUERY_ARGS else it }
         private val DOCUMENT_COLUMNS = arrayOf(
             Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
             Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS

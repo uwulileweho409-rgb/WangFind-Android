@@ -21,9 +21,13 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import com.wangfind.android.model.Action
+import com.wangfind.android.model.MAX_ATTACHMENTS
 import com.wangfind.android.model.UiState
 
-internal fun UiState.requiresRangeChoice(): Boolean = more || items.size > MAX_SELECTION
+internal val UiState.selectionLimit: Int
+    get() = if (picking) MAX_ATTACHMENTS else MAX_SELECTION
+
+internal fun UiState.requiresRangeChoice(): Boolean = more || items.size > selectionLimit
 
 @Composable
 internal fun SelectionOptions(state: UiState, send: (Action) -> Unit) {
@@ -36,10 +40,10 @@ internal fun SelectionOptions(state: UiState, send: (Action) -> Unit) {
     if (eligible.size != loaded) {
         Hint(if (state.picking) "仅可选择已完成且符合接收应用类型要求的文件。" else "已排除写入状态待确认的文件。")
     }
-    if (eligible.size in 1..MAX_SELECTION) {
+    if (eligible.size in 1..state.selectionLimit) {
         Option(Icons.Default.SelectAll, "选择已加载的 ${eligible.size} 项") { send(Action.Select(eligible)) }
     }
-    if (inverted.size <= MAX_SELECTION && (inverted.isNotEmpty() || chosen > 0)) {
+    if (inverted.size <= state.selectionLimit && (inverted.isNotEmpty() || chosen > 0)) {
         Option(Icons.Default.Deselect, "反选已加载项目", "反选后将选中 ${inverted.size} 项") {
             send(Action.Select(inverted))
         }
@@ -51,7 +55,7 @@ internal fun SelectionOptions(state: UiState, send: (Action) -> Unit) {
             Option(Icons.Default.FlipToFront, "跨页反选") { send(Action.SelectAll(invert = true)) }
         }
     }
-    Hint("一次最多选择 $MAX_SELECTION 项。超过上限会保留原选择，请缩小范围后再试。")
+    Hint("一次最多选择 ${state.selectionLimit} 项。超过上限会保留原选择，请缩小范围后再试。")
 }
 
 @Composable
@@ -69,7 +73,7 @@ internal fun SelectionProgress(state: UiState, cancel: () -> Unit) {
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Spacer(Modifier.height(SpacingTokens.sm))
-                Text("一次最多选择 $MAX_SELECTION 项。完成后请核对实际数量。")
+                Text("一次最多选择 ${state.selectionLimit} 项。完成后请核对实际数量。")
             }
         },
         confirmButton = { TextButton(onClick = cancel) { Text("取消加载") } },
@@ -77,11 +81,11 @@ internal fun SelectionProgress(state: UiState, cancel: () -> Unit) {
 }
 
 @Composable
-internal fun SelectionLimit(close: () -> Unit) {
+internal fun SelectionLimit(limit: Int, close: () -> Unit) {
     AlertDialog(
         onDismissRequest = close,
         title = { Text("已达到选择上限") },
-        text = { Text("一次最多选择 $MAX_SELECTION 项，原有选择已保留。请减小范围或分批处理。") },
+        text = { Text("一次最多选择 $limit 项，原有选择已保留。请减小范围或分批处理。") },
         confirmButton = { TextButton(onClick = close) { Text("知道了") } },
     )
 }

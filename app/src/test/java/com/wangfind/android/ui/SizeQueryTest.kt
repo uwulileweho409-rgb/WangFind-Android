@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SizeQueryTest {
+    @Test fun quickControlsUseTheSameLocalizedAndQuotedBoundsAsSql() {
+        for (raw in listOf("报告 大小：>10兆", "报告 size:\">10 MB\"")) {
+            val query = SizeQuery(raw)
+            assertTrue(query.active)
+            assertEquals("自定大小", activeSizeLabel(raw))
+            assertEquals("报告 size:<1MB", query.apply(SizeChoice.SMALL))
+        }
+        val removed = SizeQuery("size:>10MB /Download 校园").apply(SizeChoice.ANY)
+        assertEquals(listOf("/download", "校园"),
+            com.wangfind.android.index.SearchQuery.parse(removed).values)
+    }
     @Test fun activeLabelDistinguishesNamesFromQuotedTextAndPredicates() {
         for (query in listOf("", "bysj", "毕业 设计", "ext:pdf", "\"size:>100MB\"", "name:size:>100MB")) {
             assertNull(query, activeSizeLabel(query))

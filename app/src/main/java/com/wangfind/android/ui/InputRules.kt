@@ -65,7 +65,9 @@ internal fun toggleSelection(
 }
 
 internal fun eligiblePaths(items: List<Entry>, picking: Boolean): Set<String> =
-    items.asSequence().filter { !picking || !it.dir && !it.pending }.map { it.path }.toSet()
+    items.asSequence().filter { !picking || it.canAttach() }.map { it.path }.toSet()
+
+internal fun Entry.canAttach(): Boolean = !dir && !pending && !incompatible
 
 internal const val MAX_SELECTION = 2000
 

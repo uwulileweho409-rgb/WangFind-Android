@@ -975,6 +975,86 @@ class MainModelSessionTest {
     }
 
     @Config(shadows = [ListingFileIdentity::class])
+    @Test fun staleShareCannotReattachAnUncheckedFileAndFreshMenuStillSharesOne() {
+        launchPicker()
+        val pair = ui.items.filter { it.mime == "application/pdf" }
+        assertEquals(2, pair.size)
+        model.act(Action.Select(pair.mapTo(linkedSetOf()) { it.path }))
+        val origin = ui
+        val oldShare = Action.Do(Op.SHARE, origin.chosenRows())
+        assertEquals(2, oldShare.entries.size)
+        val keep = pair.first()
+        model.act(Action.Select(setOf(keep.path)))
+
+        model.actFrom(origin.accessSession, oldShare, origin)
+        val stale = fileFeedback()
+        assertTrue("A stale share emitted ${stale.javaClass.simpleName}",
+            stale is Event.Message && stale.text.isNotBlank())
+        assertEquals(setOf(keep.path), ui.selected)
+
+        // Opening one file's menu does not require a live selection bar.
+        model.act(Action.Select(emptySet()))
+        val menu = ui
+        assertTrue(menu.selected.isEmpty())
+        model.actFrom(menu.accessSession, Action.Do(Op.SHARE, listOf(keep)), menu)
+        val fresh = fileFeedback() as Event.Transfer
+        assertEquals(Event.Kind.SHARE, fresh.kind)
+        assertTrue(model.mayDeliver(fresh))
+        val uri = fresh.uris.single()
+        assertEquals(keep.path, app.documents.lookup(requireNotNull(uri.lastPathSegment))?.path)
+        assertTrue(app.options.recent.isEmpty())
+    }
+
+    @Config(shadows = [ListingFileIdentity::class])
+    @Test fun pickerSelectAllAcrossNativePagesUsesTheProvidersMimeForExistingChoices() {
+        // The native browser may decorate an unknown extension with a specific index hint.
+        // The picker and the provider both report the filename-based type instead.
+        val unknown = File(volume, "000.wfunknown").apply { writeText("synthetic content") }
+        val generic = "application/octet-stream"
+        assertEquals(generic, FileFacts.mime(unknown.name))
+        val facts = requireNotNull(Boundaries.stat(unknown))
+        val row = FileFacts.entry(unknown, volume.path, false, facts.bytes, facts.modified,
+            facts.identity, System.currentTimeMillis()).copy(mime = "application/pdf")
+        val indexed = runBlocking {
+            val batch = app.index.begin(volume.path, full = false)
+            app.index.upsert(batch, listOf(row))
+            app.index.finish(batch, true)
+            requireNotNull(app.index.get(unknown.path))
+        }
+        assertEquals("application/pdf", indexed.mime)
+        assertTrue(indexed.id > 0L)
+        // A 72-row page must leave at least one eligible PDF on the next page.
+        repeat(70) { File(volume, "gap-$it.txt").writeText("excluded") }
+        val wanted = setOf(unknown.path, File(volume, "望测毕业设计甲.pdf").path,
+            File(volume, "望测毕业设计乙.pdf").path)
+        model = MainModel(app)
+        model.configure(true, true, listOf(generic, "application/pdf"))
+        awaitState("initial attachment session") { it.granted && it.path == volume.path && !it.loading }
+        model.act(Action.Go(Page.FILES))
+        awaitState("native files") { it.page == Page.FILES && !it.loading && it.more }
+        model.act(Action.Order(Sort.NAME))
+        awaitState("first page by name") { it.sort == Sort.NAME && !it.loading && it.more }
+        val first = ui.items.single { it.path == unknown.path }
+        assertEquals(generic, first.mime)
+        assertTrue(ui.items.count { it.path in wanted } < wanted.size)
+        model.act(Action.Select(setOf(first.path)))
+        assertEquals(setOf(first.path), ui.selected)
+        model.act(Action.SelectAll(invert = false))
+        awaitState("across-page picker selection") { !it.selecting }
+        assertEquals(wanted, ui.selected)
+        assertFalse(ui.more)
+        val after = ui.items.single { it.path == unknown.path }
+        assertEquals("exercise the real optional metadata hit", indexed.id, after.id)
+        assertEquals(generic, after.mime)
+        model.act(Action.FinishPicking)
+        val result = fileFeedback() as Event.Transfer
+        assertEquals(Event.Kind.PICK, result.kind)
+        assertTrue(model.mayDeliver(result))
+        assertEquals(wanted.size, result.uris.size)
+        assertEquals(wanted, result.uris.map { app.documents.lookup(requireNotNull(it.lastPathSegment))?.path }.toSet())
+    }
+
+    @Config(shadows = [ListingFileIdentity::class])
     @Test fun oldFinishPickingCannotReturnTheUsersNewSelection() {
         launchPicker(pick = true, multiple = true)
         val pdf = ui.items.filter { it.mime == "application/pdf" }
@@ -1020,6 +1100,61 @@ class MainModelSessionTest {
         assertEquals(0, ui.clipboard)
         model.act(Action.Do(Op.COPY, ui.items))
         assertEquals(1, ui.clipboard)
+    }
+
+    @Config(shadows = [ListingFileIdentity::class])
+    @Test fun pickedMixedTypesReturnOnceAndNeverCreateAnImplicitVisit() {
+        model = MainModel(app)
+        model.configure(true, true, listOf("text/plain", "application/pdf"))
+        awaitState("initial attachment session") { it.granted && it.path == volume.path && !it.loading }
+        search("望测", 3)
+        val selected = ui.items.distinctBy(Entry::mime)
+        assertEquals(2, selected.size)
+        model.act(Action.Select(selected.map(Entry::path).toSet()))
+        model.act(Action.FinishPicking)
+        assertTrue(ui.pickerBusy)
+        model.act(Action.FinishPicking)
+        val result = fileFeedback() as Event.Transfer
+        assertEquals(Event.Kind.PICK, result.kind)
+        assertEquals("*/*", result.mime)
+        assertEquals(setOf("text/plain", "application/pdf"), result.clipTypes.toSet())
+        assertEquals(2, result.uris.distinct().size)
+        assertEquals(selected, result.pickProof)
+        assertTrue(model.mayDeliver(result))
+        assertFalse(model.mayDeliver(result))
+        assertFalse(ui.pickerBusy)
+        assertTrue(app.options.recent.isEmpty())
+        assertTrue(runBlocking { app.index.history() }.isEmpty())
+    }
+
+    @Config(shadows = [ListingFileIdentity::class])
+    @Test fun cancelledPickerDropsEvenABufferedResultAndFinishesWithoutGrants() {
+        launchPicker(pick = true)
+        val selected = ui.items.first { it.mime == "application/pdf" }
+        model.act(Action.Select(setOf(selected.path)))
+        model.act(Action.FinishPicking)
+        val result = fileFeedback() as Event.Transfer
+        assertTrue(ui.pickerBusy)
+        model.act(Action.CancelPicking)
+        assertEquals(Event.Finish, fileFeedback())
+        assertFalse(model.mayDeliver(result))
+        assertTrue(ui.selected.isEmpty())
+        assertFalse(ui.pickerBusy)
+    }
+
+    @Config(shadows = [ListingFileIdentity::class])
+    @Test fun revokedPickerAccessRejectsOldAttachmentsAndKeepsCallerRestrictions() {
+        launchPicker(pick = true)
+        model.act(Action.Select(setOf(ui.items.first { it.mime == "application/pdf" }.path)))
+        model.act(Action.FinishPicking)
+        val result = fileFeedback() as Event.Transfer
+        authorize(AppOpsManager.MODE_IGNORED)
+        assertFalse(model.mayDeliver(result))
+        model.foreground(true)
+        assertFalse(ui.granted)
+        assertEquals(listOf("application/pdf"), ui.pickerTypes)
+        model.act(Action.Back)
+        assertEquals(Event.Finish, fileFeedback())
     }
 
     @Test fun aSingleDocumentRequestRejectsMultipleOrIncompatibleRows() {

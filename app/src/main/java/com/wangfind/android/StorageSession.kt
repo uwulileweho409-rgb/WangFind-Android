@@ -6,6 +6,7 @@ import com.wangfind.android.model.Entry
 import com.wangfind.android.model.Page
 import com.wangfind.android.model.UiState
 import com.wangfind.android.storage.Boundaries
+import com.wangfind.android.storage.AttachmentTypes
 import java.io.File
 
 internal sealed interface Event {
@@ -20,7 +21,8 @@ internal sealed interface Event {
     ) : Restricted
     data class Transfer(
         val uris: List<Uri>, val mime: String, val kind: Kind, override val session: Long,
-        val pickProof: List<Entry> = emptyList()
+        val pickProof: List<Entry> = emptyList(),
+        val clipTypes: List<String> = listOf(mime)
     ) : Restricted
     sealed interface Restricted : Event { val session: Long }
     enum class Kind { OPEN, SHARE, PICK }
@@ -39,7 +41,9 @@ internal fun Event.allowedIn(state: UiState, current: Long, grant: () -> Boolean
             if (!state.picking) return true
             val proof = pending.pickProof
             proof.size == pending.uris.size && proof.size == state.selected.size &&
+                pending.uris.distinct().size == proof.size &&
                 (state.canPickMany || proof.size == 1) &&
+                proof.all { AttachmentTypes.accepts(state.pickerTypes, it.mime) } &&
                 state.retainedSelection(proof).size == proof.size
         }
     }
@@ -60,7 +64,7 @@ internal data class PendingImport(
 
 /** Recreate from a small allowlist so future fields default to hidden after revocation. */
 internal fun UiState.withoutAccess(): UiState = UiState(
-    theme = theme, density = density, picking = picking, canPickMany = canPickMany,
+    theme = theme, density = density, picking = picking, canPickMany = canPickMany, pickerTypes = pickerTypes,
     recordSearch = recordSearch, granted = false
 )
 

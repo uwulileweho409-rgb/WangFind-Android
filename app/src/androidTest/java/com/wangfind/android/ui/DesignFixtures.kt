@@ -21,8 +21,6 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
-import androidx.test.runner.lifecycle.Stage
 import com.wangfind.android.model.Entry
 import com.wangfind.android.model.Page
 import com.wangfind.android.model.ThemeMode
@@ -59,18 +57,21 @@ internal fun captureOption(key: String): String? =
     if (hostOutput == null) InstrumentationRegistry.getArguments().getString(key)
     else System.getProperty(key)
 
-/** Draw only the synthetic activity window in an explicitly opted-in native Robolectric run.
+/** Draw the window that owns the requested node in an explicitly opted-in native Robolectric run.
  * On a device, the Compose test framework obtains the actual pixels via captureToImage.
  */
 internal fun ComposeContentTestRule.pixelsOf(node: SemanticsNodeInteraction) =
     if (hostOutput == null) node.captureToImage() else hostBitmap(node).asImageBitmap()
 
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 private fun ComposeContentTestRule.hostBitmap(node: SemanticsNodeInteraction): Bitmap {
-    val rect = node.fetchSemanticsNode().boundsInWindow
+    val semantics = node.fetchSemanticsNode()
+    val rect = semantics.boundsInWindow
     return runOnUiThread {
-        val activity = ActivityLifecycleMonitorRegistry.getInstance()
-            .getActivitiesInStage(Stage.RESUMED).single()
-        val view = activity.window.decorView
+        // Compose sheets live in their own window. Drawing the Activity at these coordinates
+        // would silently photograph unrelated results behind the sheet.
+        val view = (semantics.root as androidx.compose.ui.platform.ViewRootForTest).view.rootView
+        check(view.isAttachedToWindow && view.isShown)
         val origin = IntArray(2)
         view.getLocationInWindow(origin)
         val width = rect.width.roundToInt()

@@ -156,7 +156,8 @@ class MainModel internal constructor(
     private var nextClipboardRevision = 0L
     private var clipboard: List<Entry> = emptyList()
     private var clipboardProof: Deferred<MutationScope>? = null
-    private var filters = emptyList<String>()
+    private var pickerJob: Job? = null
+    private var pickerClosed = false
     private var origin = Page.HOME
     private var homeFilter = Filter()
     private var searchFilter = Filter()
@@ -225,6 +226,7 @@ class MainModel internal constructor(
                 mutable.update {
                     it.copy(
                         granted = true, accessSession = permissionSession, roots = paths, path = tabs[tab], tabs = tabs, tab = tab, tabIds = tabIds,
+                        pickerBusy = false,
                         directoryTarget = null,
                         theme = preferences.theme, density = preferences.density, grid = preferences.grid,
                         showHidden = preferences.hidden, ignored = preferences.ignored, recordSearch = preferences.recordSearch,
@@ -297,14 +299,17 @@ class MainModel internal constructor(
     fun configure(pick: Boolean, multiple: Boolean, types: List<String>) {
         if (configured) return
         configured = true
-        filters = types.filter { it.contains('/') }.take(32)
         mutable.update {
             it.copy(picking = pick, canPickMany = pick && multiple, job = if (pick) null else it.job,
+                pickerTypes = if (pick) types.toList() else emptyList(),
                 retryTicketId = if (pick) null else it.retryTicketId)
         }
+        // An already-running sync engine can have delivered the initial roots before onCreate.
+        if (pick && ui.roots.isNotEmpty()) load()
     }
 
     private fun clearStorageState(stillGranted: Boolean, retireQueue: Boolean = true) {
+        pickerJob?.cancel()
         if (!stillGranted) app.maintenance.update(false)
         permissionSession++
         manualRefreshFolder = null
@@ -356,7 +361,15 @@ class MainModel internal constructor(
     }
 
     internal fun mayDeliver(event: Event): Boolean {
+        if (pickerClosed) return event == Event.Finish
         if (applyGrantChange()) return false
+        if (event is Event.Transfer && event.kind == Event.Kind.PICK) {
+            if (!ui.pickerBusy || event.session != permissionSession) return false
+            val ready = event.allowedIn(ui, permissionSession) { Volumes.granted(app) }
+            mutable.update { it.copy(pickerBusy = false) }
+            if (!ready) tell("所选文件或权限已变化，请重新选择")
+            return ready
+        }
         if (event is Event.Import) {
             val request = pendingImport ?: return false
             if (request.session != event.session) return false
@@ -917,13 +930,17 @@ class MainModel internal constructor(
     }
 
     private fun pickerRows(state: UiState, rows: List<Entry>): List<Entry> =
-        if (!state.picking || filters.isEmpty() || "*/*" in filters) rows else rows.map {
-            if (it.dir || it.pending || accepts(it.mime)) it else it.copy(pending = true, incompatible = true)
+        if (!state.picking) rows else rows.map { row ->
+            if (row.dir || row.pending) return@map row
+            // The caller sees the document provider's type even if MediaStore has a stale hint.
+            val mime = FileFacts.mime(row.name)
+            when {
+                !AttachmentTypes.accepts(state.pickerTypes, mime) ->
+                    row.copy(mime = mime, pending = true, incompatible = true)
+                mime != row.mime -> row.copy(mime = mime)
+                else -> row
+            }
         }
-
-    private fun accepts(mime: String) = filters.isEmpty() || filters.any {
-        it == "*/*" || it.equals(mime, true) || it.endsWith("/*") && it.substringBefore('/').equals(mime.substringBefore('/'), true)
-    }
 
     private fun saveTabs(
         tabs: List<String>, tab: Int, focus: String? = null, tabIds: List<Int> = ui.tabIds
@@ -956,7 +973,7 @@ class MainModel internal constructor(
         page: Page, focus: String? = null, tabs: List<String> = ui.tabs, tab: Int = ui.tab,
         forceLive: Boolean = false, tabIds: List<Int> = ui.tabIds
     ) {
-        if (ui.picking && page in setOf(Page.TRASH, Page.SETTINGS, Page.DUPLICATES)) {
+        if (ui.picking && page in setOf(Page.TRASH, Page.SETTINGS, Page.DUPLICATES, Page.STORAGE)) {
             tell("完成选择后可用")
             return
         }
@@ -986,7 +1003,8 @@ class MainModel internal constructor(
     }
 
     private fun allowed(entry: Entry, picking: Boolean): Boolean =
-        !entry.pending && (!picking || !entry.dir && accepts(entry.mime))
+        !entry.pending && !entry.incompatible &&
+            (!picking || !entry.dir && AttachmentTypes.accepts(ui.pickerTypes, entry.mime))
 
     private fun selectAll(invert: Boolean) {
         val current = ui
@@ -1021,6 +1039,7 @@ class MainModel internal constructor(
                         } else nativePage(File(current.path), volumes, current.sort,
                             current.showHidden, MAX_SELECTED + 1, 0)
                         if (rows.size > MAX_SELECTED) throw SelectionLimit()
+                        val shown = pickerRows(current, rows)
                         val old = current.items.associateBy { it.path }
                         val byPath = rows.associateBy { it.path }
                         // Selection may have been confirmed before a missed
@@ -1032,8 +1051,7 @@ class MainModel internal constructor(
                                 else now == null || before.dir != now.dir || before.size != now.size ||
                                     before.modified != now.modified || before.identity != now.identity ||
                                     before.root != now.root || before.readKey?.physical != now.readKey?.physical
-                            } || current.retainedSelection(rows) != current.selected) throw SelectionChanged()
-                        val shown = pickerRows(current, rows)
+                            } || current.retainedSelection(shown) != current.selected) throw SelectionChanged()
                         offset = rows.size
                         selectAcrossPages(current.selected, invert, shown, false,
                             { allowed(it, current.picking) }) { throw SelectionChanged() }
@@ -1051,6 +1069,8 @@ class MainModel internal constructor(
                 if (current.page.tracksListing() && version != sync.revision.value) throw SelectionChanged()
                 if (current.offPage.isNotEmpty() && current.retainedSelection(items) != current.selected)
                     throw SelectionChanged()
+                if (current.picking && paths.size > MAX_ATTACHMENTS)
+                    return@launch tell("一次最多选择 $MAX_ATTACHMENTS 个附件，已保留原选择")
                 nextOffset = offset
                 mutable.update { it.copy(items = items, listingGeneration = token, hints = hints,
                     selected = paths, offPage = emptyList(), more = false) }
@@ -1095,12 +1115,14 @@ class MainModel internal constructor(
             if (action is Action.Do) tell("存储授权或设备已变化，请重新选择")
             return
         }
-        // Restore is the one direct queue submission from the multi-select bar.
-        // A successful enqueue clears selection synchronously, before a new frame.
-        // Ignore taps still queued by that retired bar. A menu has no selection,
-        // and a frozen confirmation never needs its rows to stay on screen.
-        if (action is Action.Do && action.op == Op.RESTORE &&
-            origin != null && origin.selected.isNotEmpty() && origin.selected != ui.selected) return
+        // Ignore queued taps from a retired selection bar, including a share
+        // that would otherwise expose an attachment the user just unchecked.
+        // Menus and confirmed operations do not require the rows to remain visible.
+        if (action is Action.Do && (action.op == Op.RESTORE || action.op == Op.SHARE) &&
+            origin != null && origin.selected.isNotEmpty() && origin.selected != ui.selected) {
+            if (action.op == Op.SHARE) tell("选择已变化，请确认当前选择后再分享")
+            return
+        }
         if (action == Action.FinishPicking && origin != null) {
             // The result belongs to the selection shown at the tap. A later
             // valid selection cannot authorize returning different documents.
@@ -1120,6 +1142,17 @@ class MainModel internal constructor(
     }
 
     fun act(action: Action) {
+        if (pickerClosed) return
+        if (ui.picking && (action == Action.CancelPicking ||
+                action == Action.Back && (ui.pickerBusy || !ui.granted))) {
+            pickerClosed = true
+            pickerJob?.cancel()
+            stopSelection()
+            mutable.update { it.copy(pickerBusy = false, selected = emptySet(), offPage = emptyList()) }
+            out.trySend(Event.Finish)
+            return
+        }
+        if (ui.pickerBusy) return
         if (applyGrantChange() && action != Action.Back && action != Action.Grant) return
         if (ui.selecting && action != Action.Back && action != Action.CancelSelectionLoad) return
         if (action == Action.Back) return back()
@@ -1149,7 +1182,7 @@ class MainModel internal constructor(
         }
         if (!ui.granted) return
         when (action) {
-            Action.Back, Action.Grant, Action.SourceRulesChanged, Action.RefreshSourceClassification -> Unit
+            Action.Back, Action.Grant, Action.CancelPicking, Action.SourceRulesChanged, Action.RefreshSourceClassification -> Unit
             is Action.Go -> openPage(action.page)
             Action.Tasks -> if (!ui.picking) _overlay.update { it.copy(tasks = true) }
             Action.Dual -> if (!ui.picking) toggleDual()
@@ -1161,6 +1194,7 @@ class MainModel internal constructor(
                     searchFilter = Filter()
                     searchCadence.reset()
                 }
+                if (action.clearFilters) searchFilter = Filter()
                 changeSearch(action.query.boundedSearch(), typing = true)
             }
             is Action.ApplyFilter -> {
@@ -1234,7 +1268,9 @@ class MainModel internal constructor(
                 val selected = action.paths.intersect(available)
                 if (!ui.picking && selected.size != action.paths.size)
                     return tell("无法确认所选项目，已保留原选择")
-                if (selected.size > MAX_SELECTED) tell("一次最多选择 $MAX_SELECTED 项，请缩小范围")
+                if (ui.picking && selected.size > MAX_ATTACHMENTS)
+                    tell("一次最多选择 $MAX_ATTACHMENTS 个附件，已保留原选择")
+                else if (selected.size > MAX_SELECTED) tell("一次最多选择 $MAX_SELECTED 项，请缩小范围")
                 else if (!ui.picking || ui.canPickMany || selected.size <= 1) {
                     mutable.update { it.copy(selected = selected, offPage = held) }
                 }
@@ -1313,7 +1349,7 @@ class MainModel internal constructor(
                 val entries = ui.items.filter { it.path in ui.selected }
                 if (ui.picking && entries.isNotEmpty() && entries.size == ui.selected.size &&
                     (ui.canPickMany || entries.size == 1) &&
-                    entries.all { !it.dir && accepts(it.mime) && !it.pending }) {
+                    entries.all { allowed(it, true) }) {
                     transfer(entries, Event.Kind.PICK)
                 }
             }
@@ -1342,8 +1378,8 @@ class MainModel internal constructor(
         }
     }
 
-    private fun io(dispatcher: CoroutineDispatcher = Dispatchers.IO, block: suspend () -> Unit) {
-        viewModelScope.launch(dispatcher) {
+    private fun io(dispatcher: CoroutineDispatcher = Dispatchers.IO, block: suspend () -> Unit): Job {
+        return viewModelScope.launch(dispatcher) {
             try {
                 block()
             } catch (e: CancellationException) {
@@ -1521,32 +1557,39 @@ class MainModel internal constructor(
     }
 
     private fun transfer(entries: List<Entry>, kind: Event.Kind) {
-        if (entries.any { it.dir || it.pending } || entries.isEmpty()) {
+        if (entries.any { it.dir || it.pending || it.incompatible } || entries.isEmpty()) {
             tell("只能分享已完成的文件，请先将文件夹压缩为 ZIP")
             return
         }
-        if (entries.size > 128 || entries.sumOf { it.path.length } > 40000) {
+        if (entries.size > MAX_ATTACHMENTS) {
             tell("所选文件较多，请分批发送或先压缩")
             return
         }
         val volumes = roots.toList()
         val session = permissionSession
         val generation = grantGeneration
-        io {
-            fun requireAccess() {
-                if (generation != grants.generation.value || session != permissionSession ||
-                    !Volumes.granted(app)) throw SecurityException()
+        val picking = kind == Event.Kind.PICK
+        if (picking) mutable.update { it.copy(pickerBusy = true) }
+        val job = io {
+            var queued = false
+            try {
+                val uris = attachmentUris(app, entries, volumes) {
+                    if (generation != grants.generation.value || session != permissionSession ||
+                        !Volumes.granted(app)) throw SecurityException()
+                }
+                val types = entries.map { FileFacts.mime(it.name) }.distinct()
+                if (kind == Event.Kind.OPEN) preferences.recent = listOf(entries.first().path) + preferences.recent
+                val proof = if (picking) entries.toList() else emptyList()
+                out.send(Event.Transfer(uris, AttachmentTypes.common(types), kind, session, proof, types))
+                queued = true
+            } finally {
+                // A buffered result keeps the button disabled until mayDeliver rechecks its session.
+                if (picking && !queued) mutable.update {
+                    if (it.accessSession == session) it.copy(pickerBusy = false) else it
+                }
             }
-            val uris = entries.map { entry ->
-                requireAccess()
-                ReadOnlyDocuments.uri(app, entry, volumes)
-            }
-            val mime = entries.map { it.mime }.distinct().singleOrNull()?.ifBlank { "*/*" } ?: "*/*"
-            requireAccess()
-            if (kind == Event.Kind.OPEN) preferences.recent = listOf(entries.first().path) + preferences.recent
-            val proof = if (kind == Event.Kind.PICK) entries.toList() else emptyList()
-            out.send(Event.Transfer(uris, mime, kind, session, proof))
         }
+        if (picking) pickerJob = job
     }
 
     internal fun closeTasks() = _overlay.update { it.copy(tasks = false) }

@@ -29,7 +29,7 @@ internal fun Entry.listMetadata(
     val reason = hints?.reason.orEmpty()
     if (!enlarged && page == Page.SEARCH && reason.isNotBlank()) part(displayText(reason))
     if (page == Page.DUPLICATES && evidence.isNotBlank()) part(displayText(evidence))
-    if (pending) part(if (incompatible) "类型不符" else "待确认")
+    if (incompatible) part("类型不符") else if (pending) part("待确认")
     if (showOrigin) {
         val origin = if (source == "未知" || source.isBlank()) "来源未知" else source
         part(origin)

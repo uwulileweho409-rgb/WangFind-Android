@@ -319,6 +319,21 @@ class FileIndex internal constructor(
             .sortedWith(compareBy<String>({ fold(it) }, { it }))
     }
 
+    /** Bound the menu, use arguments for user input, and never include revoked or pending files. */
+    internal suspend fun extensionLabels(prefix: String = "", includeHidden: Boolean = false): List<String> =
+        read { db, access, signal ->
+            if (access.roots.isEmpty()) return@read emptyList()
+            val needle = fold(prefix.trim().trimStart('.'))
+            val visibility = if (includeHidden) "" else " AND hidden=0"
+            val matching = if (needle.isEmpty()) "" else " AND instr(ext,?)=1"
+            val args = if (needle.isEmpty()) access.roots else access.roots + needle
+            db.rawQuery(
+                "SELECT DISTINCT ext FROM files WHERE ${access.sql} AND dir=0 AND pending=0" +
+                    visibility + " AND ext<>''" + matching + " LIMIT 128",
+                args.toTypedArray(), signal
+            ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }.sorted()
+        }
+
     /** Metadata-only pass; leave identities, timestamps, visibility, pending flags, history and FTS unchanged. */
     internal suspend fun reclassifySources(
         root: String, rules: List<SourceRule>, appLabels: Map<String, String>, stillGranted: () -> Boolean
@@ -335,6 +350,48 @@ class FileIndex internal constructor(
             changed += page.second
         }
         return changed
+    }
+
+    /**
+     * Single-volume candidates for the system picker. A provider can start the process before
+     * any UI grants are installed. Its caller resolves and rechecks the opaque root separately.
+     * Keep display names literal (including quotes and "ext:") and use our normal pinyin key.
+     * Seek by row ID so rejecting a page of stale or wrong-type rows never repeats earlier pages.
+     */
+    internal fun searchDocuments(
+        root: String, name: String, minSize: Long, modifiedSince: Long,
+        beforeId: Long?, limit: Int, signal: CancellationSignal
+    ): List<Entry> {
+        signal.throwIfCanceled()
+        require(isCleanPath(root))
+        if (name.length > 1024 || '/' in name || '\u0000' in name) return emptyList()
+        val db = database.readableDatabase
+        val where = mutableListOf("root=?", "dir=0", "hidden=0", "pending=0", "stale=0", "identity<>''")
+        val args = mutableListOf(root)
+        if (beforeId != null) {
+            where += "id<?"
+            args += beforeId.toString()
+        }
+        if (minSize >= 0) {
+            where += "size>=?"
+            args += minSize.toString()
+        }
+        if (modifiedSince >= 0) {
+            where += "modified>=?"
+            args += modifiedSince.toString()
+        }
+        if (name.isNotEmpty()) {
+            val needle = fold(name)
+            where += "instr(search_key,?)>0"
+            args += needle
+            val grams = Grams.plan(needle, false)
+            // The main search likewise avoids relying on potentially stale numeric postings.
+            if (database.fts && !grams.numericSelection && grams.terms.isNotEmpty()) {
+                where += "id IN (SELECT docid FROM grams WHERE grams MATCH ?)"
+                args += grams.terms.take(16).joinToString(" ")
+            }
+        }
+        return db.rows(where.joinToString(" AND "), args, "id DESC", limit, 0, signal)
     }
 
     suspend fun search(

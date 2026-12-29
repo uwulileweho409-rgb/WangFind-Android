@@ -30,10 +30,14 @@ internal enum class Naming(val heading: String) {
 }
 
 internal sealed interface Panel {
+    data class Commands(
+        val field: com.wangfind.android.index.QueryField? = null, val index: Int? = null,
+    ) : Panel
     data object Filters : Panel
     data object Size : Panel
     data object Roots : Panel
     data object Trail : Panel
+    data class PickerFolder(val path: String) : Panel
     data class View(val target: DirectoryTarget?) : Panel
     data object Selection : Panel
     data object SelectionLimit : Panel
@@ -121,6 +125,7 @@ internal fun PanelHost(
             } else onAction(action)
         }
         when (panel) {
+            is Panel.Commands -> QueryCommands(state, panel, ::close) { dispatch(it) }
             Panel.Filters -> Sheet(::close) {
                 DateFilters(
                     state.filter, state.page == Page.SEARCH,
@@ -132,6 +137,11 @@ internal fun PanelHost(
                 SizeOptions(SizeQuery(state.query)) { dispatch(Action.Search(it)) }
             }
             Panel.Trail -> TrailPicker(state, ::close, ::dispatch)
+            is Panel.PickerFolder -> Confirm(
+                title = "切换文件夹？",
+                message = "进入其他文件夹会取消当前已选的 ${state.selected.size} 项。\n${displayText(panel.path)}",
+                accept = "切换文件夹", close = ::close,
+            ) { dispatch(Action.Browse(panel.path)) }
             Panel.Roots -> Sheet(::close) {
                 Section("存储位置")
                 state.roots.forEach { (path, name) ->
@@ -140,7 +150,7 @@ internal fun PanelHost(
             }
             is Panel.View -> Sheet(::close) { ViewOptions(state, panel.target, ::dispatch) { set(Panel.Selection) } }
             Panel.Selection -> Sheet(::close) { SelectionOptions(state, ::dispatch) }
-            Panel.SelectionLimit -> SelectionLimit(::close)
+            Panel.SelectionLimit -> SelectionLimit(state.selectionLimit, ::close)
             Panel.Order -> Sheet(::close) {
                 Section("排序方式")
                 Sort.entries.filter { it.displayOrderFor(state.page) == it }.forEach { order ->

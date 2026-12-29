@@ -266,11 +266,11 @@ internal fun FileTile(
     }
     val subject = if (location == null || path.value.isEmpty()) title else "$title，${path.value}"
     val fallback = if (hints == null) terms else emptyList()
-    val showCheck = (selection || picking) && !entry.pending && !(picking && entry.dir)
+    val showCheck = if (picking) entry.canAttach() else selection && !entry.pending
     val locating = page == Page.HOME || page == Page.SEARCH
     val enlarged = !grid && locating && LocalDensity.current.fontScale >= 1.3f &&
         !(shortLandscape && page == Page.HOME)
-    val unselectable = entry.pending && (selection || picking)
+    val unselectable = if (picking) !entry.dir && !entry.canAttach() else selection && entry.pending
     // Directory rows retain the locate transition. Idle search rows have no transparent
     // paint pass or per-row animation coroutine. In selection mode draw without recomposing.
     val tint = if (page == Page.FILES || selection || checked || focused) {
@@ -304,7 +304,7 @@ internal fun FileTile(
                 else -> "打开文件"
             },
             onLongClickLabel = "选择项目",
-            onLongClick = if (entry.pending || picking && entry.dir) null else onSelect,
+            onLongClick = if (entry.pending || picking && !showCheck) null else onSelect,
         )
     val match = hints?.reason.orEmpty().takeIf { page == Page.SEARCH }.orEmpty()
     // A landscape IME may leave less than one four-line row. Keep the

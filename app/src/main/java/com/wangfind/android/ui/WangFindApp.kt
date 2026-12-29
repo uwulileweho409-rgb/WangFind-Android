@@ -107,14 +107,20 @@ private fun WangFindWindow(state: UiState, onAction: (Action) -> Unit) {
                     val send: (Action) -> Unit = { action ->
                         if (action is Action.Select) starting = false
                         if (action !is Action.Search && action != Action.More) focus.clearFocus()
-                        onAction(action)
+                        // Browsing changes the current selection scope. This also covers
+                        // breadcrumbs, volume changes and search results containing folders.
+                        if (action is Action.Browse && state.picking && state.selected.isNotEmpty()) {
+                            if (state.page != Page.FILES || state.path != action.path) {
+                                show(Panel.PickerFolder(action.path))
+                            }
+                        } else onAction(action)
                     }
                     // Keep search chrome stable across loading and ready frames. Never use
                     // these wrappers for file rows, selection, clipboard or modal actions.
                     val toolSend = rememberToolCallback(send)
                     val toolShow = rememberToolCallback(show)
                     Row(Modifier.fillMaxSize()) {
-                        if (wide && nav) Navigation(state.page, rail = true, send = toolSend)
+                        if (wide && nav) Navigation(state.page, rail = true, picking = state.picking, send = toolSend)
                         Column(Modifier.weight(1f).fillMaxHeight()) {
                             if (state.page == Page.SEARCH && !choosing) {
                                 SearchInput(state.query, state.filter.active, { toolShow(Panel.Filters) }, toolSend)
@@ -139,7 +145,7 @@ private fun WangFindWindow(state: UiState, onAction: (Action) -> Unit) {
                                         state.accessSession, Modifier.align(Alignment.TopCenter))
                                 }
                             }
-                            if (!compact) {
+                            if (!compact && !state.picking) {
                                 state.job?.let { job ->
                                     // Retire an in-flight press when the visible ticket changes.
                                     key(job.ticketId) { ProgressLine(job) { send(Action.CancelJob(job.ticketId)) } }
@@ -149,15 +155,22 @@ private fun WangFindWindow(state: UiState, onAction: (Action) -> Unit) {
                                 (state.selected.isNotEmpty() to (state.clipboard > 0)), duration = MotionTokens.quick,
                             )) {
                                 if (starting && state.selected.isEmpty()) Hint("点按文件或文件夹进行选择")
-                                else BottomActions(state, send, show)
+                                else if (state.picking) {
+                                    if (!state.selecting && (!ime || choosing || state.pickerBusy)) {
+                                        AttachmentBar(state, send)
+                                    }
+                                } else BottomActions(state, send, show)
                             }
-                            if (!wide && nav) Navigation(state.page, rail = false, send = toolSend)
+                            if (!wide && nav) Navigation(state.page, rail = false, picking = state.picking, send = toolSend)
                         }
                     }
                     if (state.selecting) {
                         SelectionProgress(state) { onAction(Action.CancelSelectionLoad) }
                     } else if (!obsolete) {
-                        panel?.let { PanelHost(it, state, { next -> panel = next }, onAction) }
+                        panel?.let {
+                            val dispatch = if (state.picking && it !is Panel.PickerFolder) send else onAction
+                            PanelHost(it, state, { next -> panel = next }, dispatch)
+                        }
                     }
                 }
             }
@@ -173,16 +186,6 @@ private fun BottomActions(
 ) {
     when {
         state.selecting -> Unit
-        state.picking && state.selected.isNotEmpty() &&
-            state.items.any { it.path in state.selected && (it.pending || it.incompatible) } ->
-            Hint("文件状态已变化，请取消选择后重新检查。")
-        state.picking && state.selected.isNotEmpty() -> {
-            Button(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                onClick = { send(Action.FinishPicking) },
-            ) { Text("完成选择（${state.selected.size}）") }
-        }
-        state.picking -> Unit
         state.selected.isNotEmpty() -> {
             val chosen = remember(state.items, state.selected, state.offPage) { state.chosenRows() }
             if (chosen.size == state.selected.size) {
@@ -222,6 +225,9 @@ private fun ContentGrid(
     val browsing = page != Page.STORAGE && page != Page.SETTINGS && (page != Page.SEARCH || state.searching)
     val loadingFeedback = showLoading(state)
     val pending = LocalPendingSearch.current
+    val scan = state.scan.takeUnless { state.picking }
+    val job = state.job.takeUnless { state.picking }
+    val retryId = state.retryTicketId.takeUnless { state.picking }
     val grid = browsing && state.grid
     val minColumn = maxOf(
         DensityTokens.current.gridColumn,
@@ -276,9 +282,9 @@ private fun ContentGrid(
     if (directory != null) {
         // Keep the content offset in sync with toolbars above the first file in the grid.
         val leading = (if (scrollingTools) 1 else 0) + (if (resultTools) 1 else 0) +
-            (if (state.scan != null) 1 else 0) +
-            (if (compact && state.job != null) 1 else 0) +
-            (if (!state.error.isNullOrBlank() || state.retryTicketId != null) 1 else 0)
+            (if (scan != null) 1 else 0) +
+            (if (compact && job != null) 1 else 0) +
+            (if (!state.error.isNullOrBlank() || retryId != null) 1 else 0)
         // Selection removes the count row and changes the available height.
         // Preserve an edge only when the user was already there. Otherwise
         // leave Compose's keyed file and pixel anchor alone.
@@ -330,9 +336,9 @@ private fun ContentGrid(
         }
     }
     fun select(file: Entry) {
-        if (state.selecting || file.pending || state.picking && file.dir) return
+        if (state.selecting || file.pending || state.picking && !file.canAttach()) return
         val multiple = !state.picking || state.canPickMany
-        if (multiple && state.selected.size >= MAX_SELECTION && file.path !in state.selected) {
+        if (multiple && state.selected.size >= state.selectionLimit && file.path !in state.selected) {
             show(Panel.SelectionLimit)
         } else {
             val paths = toggleSelection(state.selected, file.path, multiple)
@@ -367,14 +373,13 @@ private fun ContentGrid(
                 Hint(if (state.picking) "系统尚未确认文件是否写入完成，暂时不能选择。" else PENDING_NOTICE)
             }
         }
-        state.scan?.let { scan ->
+        if (scan != null) {
             wide { ProgressLine(scan) { send(Action.CancelScan) } }
         }
-        if (compact) state.job?.let { job ->
+        if (compact && job != null) {
             wide { key(job.ticketId) { ProgressLine(job) { send(Action.CancelJob(job.ticketId)) } } }
         }
         val error = state.error
-        val retryId = state.retryTicketId
         if (!error.isNullOrBlank()) {
             wide {
                 key(retryId) { Failure(error) { send(if (retryId != null) Action.Retry(retryId) else Action.Refresh) } }

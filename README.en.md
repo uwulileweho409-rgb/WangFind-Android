@@ -4,14 +4,16 @@
 
 An offline Android file manager for finding recent downloads and searching Chinese filenames by pinyin. Browse folders, select multiple files, copy, move, rename, restore from trash and work with ZIP archives.
 
-**0.1.0-dev14 · Android 8.0+ · Developer preview**  
+**0.1.0-dev15 · Android 8.0+ · Developer preview**  
 Test on spare copies. Full validation on Huawei hardware is pending. No stable APK is offered here.
 
-## What's new in dev14
+## What's new in dev15
 
-Search selections survive refreshes, sorting and pagination. Trash confirmations stay open when unrelated folders change. Operations still check for replaced files and revoked access. This release also improves multi-window updates, batch rename recovery messages and ZIP input checks.
+- Open the search command panel to combine folder, type and date filters. Edit or remove individual conditions, or select several extensions in one condition.
+- Select attachments in WangFind when the calling app allows an external picker. The caller controls accepted types and multiple selection. Only confirmed files receive read grants.
+- On one Huawei device, WeChat exposed the standalone picker. ChatGPT exposed the WangFind document source in the system picker without a launch button. Other versions may differ. End-to-end compatibility is still under evaluation.
 
-This source preview includes regression tests. The development build passed 197 targeted cases. A same-key upgrade from dev13 was verified on an Android 12 emulator. Local debug builds use a different signing key. See the [changelog](CHANGELOG.md).
+[Android preview](https://github.com/uwulileweho409-rgb/WangFind-Android/releases) · [Changelog](CHANGELOG.md)
 
 ## Try it
 

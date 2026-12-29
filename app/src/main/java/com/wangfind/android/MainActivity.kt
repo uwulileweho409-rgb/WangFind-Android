@@ -50,13 +50,17 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val pick = intent?.action == Intent.ACTION_GET_CONTENT
-        val types = if (pick) runCatching {
-            intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)?.take(32)?.filterNotNull()
-                ?.filter { it.length in 3..255 && '/' in it }
-                ?.takeIf { it.isNotEmpty() } ?: listOfNotNull(intent.type)
-        }.getOrDefault(emptyList()) else emptyList()
-        val multiple = pick && runCatching { intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false) }.getOrDefault(false)
-        model.configure(pick, multiple, types)
+        if (pick) {
+            // Cancel by default, even when the caller supplied an unusable MIME filter.
+            setResult(RESULT_CANCELED)
+            val request = AttachmentRequest.from(intent)
+            if (request == null) {
+                toast("接收应用指定的文件类型无效或不兼容")
+                finish()
+                return
+            }
+            model.configure(true, request.multiple, request.types)
+        } else model.configure(false, false, emptyList())
         setContent {
             val state by model.state.collectAsStateWithLifecycle()
             val overlay by model.overlay.collectAsStateWithLifecycle()
@@ -157,38 +161,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun deliverFiles(event: Event.Transfer) {
-        check(Volumes.granted(this))
-        val first = event.uris.first()
-        val single = event.uris.size == 1
-        val result = Intent().apply {
-            clipData = ClipData("望寻", arrayOf(event.mime), ClipData.Item(first)).also { clip ->
-                event.uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
-            }
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
+        if (isFinishing || isDestroyed || !Volumes.granted(this)) return
+        val result = event.readIntent("$packageName.documents")
         when (event.kind) {
             Event.Kind.PICK -> {
-                if (!model.state.value.picking || !single && !model.state.value.canPickMany) return
-                if (single) result.setDataAndType(first, event.mime) else result.type = event.mime
+                if (!model.state.value.picking || event.uris.size > 1 && !model.state.value.canPickMany) return
                 setResult(RESULT_OK, result)
                 finish()
             }
-            Event.Kind.OPEN -> {
-                result.action = Intent.ACTION_VIEW
-                result.setDataAndType(first, event.mime)
-                startActivity(Intent.createChooser(result, "选择应用打开"))
-            }
-            Event.Kind.SHARE -> {
-                result.type = event.mime
-                if (single) {
-                    result.action = Intent.ACTION_SEND
-                    result.putExtra(Intent.EXTRA_STREAM, first)
-                } else {
-                    result.action = Intent.ACTION_SEND_MULTIPLE
-                    result.putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(event.uris))
-                }
-                startActivity(Intent.createChooser(result, "分享文件"))
-            }
+            Event.Kind.OPEN -> startActivity(Intent.createChooser(result, "选择应用打开"))
+            Event.Kind.SHARE -> startActivity(Intent.createChooser(result, "分享文件"))
         }
     }
 }

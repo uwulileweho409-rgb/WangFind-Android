@@ -6,6 +6,9 @@ import androidx.compose.material.icons.filled.DataUsage
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import com.wangfind.android.index.QueryComposer
+import com.wangfind.android.index.QueryField
+import com.wangfind.android.index.QueryGrammar
 
 internal enum class SizeChoice(val label: String, val expression: String) {
     ANY("不限大小", ""),
@@ -16,56 +19,25 @@ internal enum class SizeChoice(val label: String, val expression: String) {
     GIGABYTE("至少 1 GB", "size:>=1GB"),
 }
 
-private val sizeToken = Regex(
-    """(?:size|大小):(?:>=|<=|>|<|=)?\d{1,20}(?:\.\d{1,8})?(?:[kmgt]i?b?|b|[千兆])?""",
-    RegexOption.IGNORE_CASE,
-)
-
-/** Presets edit only complete, unquoted size predicates. Keep the rest of the user's query verbatim. */
+/** The same words and quoted values that became SQL predicates must drive the quick menu. */
 internal class SizeQuery(private val raw: String) {
-    private val spans = mutableListOf<IntRange>()
-    val editable: Boolean
-    val active get() = spans.isNotEmpty()
-    val choice: SizeChoice?
-
-    init {
-        var inQuote = false
-        var from = -1
-        var words = 0
-        for (i in 0..raw.length) {
-            if (i == raw.length || (!inQuote && raw[i].isWhitespace())) {
-                if (from >= 0) {
-                    words++
-                    if (sizeToken.matches(raw.substring(from, i))) spans += from until i
-                }
-                from = -1
-            } else {
-                if (from < 0) from = i
-                if (raw[i] == '"') inQuote = !inQuote
-            }
-        }
-        // The index accounts for at most 24 words. Leave room for a two-sided range.
-        editable = !inQuote && words - spans.size <= 22
-        val current = spans.joinToString(" ") { raw.substring(it) }
-        choice = SizeChoice.entries.firstOrNull { it.expression.equals(current, ignoreCase = true) }
-    }
+    private val terms = QueryComposer.parts(raw)
+    private val sizes = terms.filter { it.field == QueryField.SIZE }
+    val editable = terms.size - sizes.size <= QueryGrammar.MAX_PARTS - 2 &&
+        !QueryGrammar.words(raw).any { it.unclosed }
+    val active get() = sizes.isNotEmpty()
+    private val current = sizes.joinToString(" ") { "size:" + it.value }
+    val choice = SizeChoice.entries.firstOrNull { it.expression.equals(current, ignoreCase = true) }
 
     fun apply(selection: SizeChoice): String {
         if (!editable || selection == choice) return raw
-        val result = StringBuilder(raw)
-        for (span in spans.asReversed()) {
-            val end = span.last + 1
-            val stop = if (end < result.length && result[end].isWhitespace()) end + 1 else end
-            result.delete(span.first, stop)
-        }
-        val rest = result.toString().trim()
-        return listOf(rest, selection.expression).filter(String::isNotBlank).joinToString(" ")
+        return QueryComposer.replaceSizes(raw, selection.expression) ?: raw
     }
 }
 
 /** The quick filter only needs a label. Plain typing cannot contain a size predicate. */
 internal fun activeSizeLabel(query: String): String? {
-    if (':' !in query) return null
+    if (':' !in query && '：' !in query) return null
     val size = SizeQuery(query)
     return if (size.active) size.choice?.label ?: "自定大小" else null
 }

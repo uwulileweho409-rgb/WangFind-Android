@@ -115,6 +115,8 @@ data class UiState(
     val ignored: List<String> = emptyList(),
     val picking: Boolean = false,
     val canPickMany: Boolean = false,
+    val pickerTypes: List<String> = emptyList(),
+    val pickerBusy: Boolean = false,
     val density: ListDensity = ListDensity.STANDARD,
     val hints: Map<String, MatchHints> = emptyMap(),
     val recordSearch: Boolean = true,
@@ -167,13 +169,14 @@ sealed interface Action {
     }
     data class Import(val target: DirectoryTarget?) : Action
     data object FinishPicking : Action
+    data object CancelPicking : Action
     data object ToggleHidden : Action
     data object ToggleGrid : Action
     data object AddTab : Action
     data class Tab(val index: Int, val close: Boolean = false) : Action
     data class Go(val page: Page) : Action
     data class Browse(val path: String) : Action
-    data class Search(val query: String) : Action
+    data class Search(val query: String, val clearFilters: Boolean = false) : Action
     data class ApplyFilter(val filter: Filter) : Action
     data class Order(val sort: Sort) : Action
     data class Theme(val mode: ThemeMode) : Action

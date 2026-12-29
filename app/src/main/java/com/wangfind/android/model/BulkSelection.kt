@@ -4,6 +4,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 internal const val MAX_SELECTED = 2000
+internal const val MAX_ATTACHMENTS = 128
 internal class SelectionLimit : Exception()
 internal class SelectionChanged : Exception()
 

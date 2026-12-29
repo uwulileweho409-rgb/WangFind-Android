@@ -4,7 +4,9 @@ package com.wangfind.android.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -24,6 +26,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import com.wangfind.android.index.QueryField
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -265,22 +269,24 @@ private data class FilterControl(
 )
 
 @Composable
-private fun RowScope.FilterButton(control: FilterControl, arrow: Boolean) {
+private fun RowScope.FilterButton(control: FilterControl, arrow: Boolean, scrollable: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     Row(
-        Modifier.weight(1f).clip(ShapeTokens.control)
+        (if (scrollable) Modifier.widthIn(min = SpacingTokens.touch) else Modifier.weight(1f)).clip(ShapeTokens.control)
             .background(if (control.active) colors.primaryContainer else colors.surface)
             .semantics { selected = control.active }
             .clickable(role = Role.Button, onClick = control.open)
             .heightIn(min = SpacingTokens.touch)
-            .padding(horizontal = SpacingTokens.xs, vertical = SpacingTokens.xs),
+            .padding(horizontal = if (scrollable) SpacingTokens.sm else SpacingTokens.xs,
+                vertical = SpacingTokens.xs),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val ink = if (control.active) colors.onPrimaryContainer else colors.onSurfaceVariant
         Text(
-            control.label, Modifier.weight(1f, fill = false), color = ink, textAlign = TextAlign.Center,
-            style = MaterialTheme.typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            control.label, if (scrollable) Modifier else Modifier.weight(1f, fill = false),
+            color = ink, textAlign = TextAlign.Center,
+            style = MaterialTheme.typography.labelLarge, maxLines = if (scrollable) 1 else 2, overflow = TextOverflow.Ellipsis,
         )
         if (arrow && !control.active) {
             Icon(Icons.Default.ArrowDropDown, null, Modifier.size(IconTokens.inline), tint = ink)
@@ -307,20 +313,31 @@ internal fun FiltersRow(
     sizeLabel: String?,
     chooseSize: () -> Unit,
     sourceLabels: List<String>,
+    command: ((QueryField?) -> Unit)? = null,
 ) {
     var quickExpanded by remember(search) { mutableStateOf(false) }
+    fun facet(field: QueryField) {
+        if (command == null || filter.active) expand() else command(field)
+    }
     val choices = buildList {
-        add(FilterControl(filter.label.ifEmpty { "时间" }, filter.label.isNotEmpty(), expand))
-        add(FilterControl(filter.kind.ifEmpty { "类型" }, filter.kind.isNotEmpty(), expand))
+        add(FilterControl(filter.label.ifEmpty { "时间" }, filter.label.isNotEmpty()) { facet(QueryField.DATE) })
+        add(FilterControl(filter.kind.ifEmpty { "类型" }, filter.kind.isNotEmpty()) { facet(QueryField.TYPE) })
         if (search) {
             add(FilterControl(sizeLabel ?: "大小", sizeLabel != null, chooseSize))
         }
-        add(FilterControl(filter.source.ifEmpty { "来源" }, filter.source.isNotEmpty(), expand))
+        add(FilterControl(filter.source.ifEmpty { "来源" }, filter.source.isNotEmpty()) { facet(QueryField.SOURCE) })
     }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = SpacingTokens.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (command != null) {
+            TextButton(
+                onClick = { command(null) },
+                contentPadding = PaddingValues(horizontal = SpacingTokens.sm),
+                modifier = Modifier.testTag("wf-commands").semantics { contentDescription = "搜索指令" },
+            ) { Text("指令", maxLines = 1) }
+        }
         if (filter.active) {
             Tool(Icons.Default.RestartAlt, "清空时间、类型与来源") { change(Filter()) }
         }
@@ -331,7 +348,16 @@ internal fun FiltersRow(
             val minimumGlyphs = if (search && sizeLabel != null) 4 else 2
             val minimum = maxOf(SpacingTokens.touch, glyph * minimumGlyphs + SpacingTokens.sm)
             val perLine = if (cell < minimum) 2 else choices.size
-            Column {
+            if (command != null && cell < minimum) {
+                // Keep one tool row on narrow or large-text screens. A second row
+                // clips the first file's 48 dp actions when the IME is visible.
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    listOf(choices[1], choices[2], choices[0], choices[3]).forEach {
+                        FilterButton(it, arrow = false, scrollable = true)
+                    }
+                }
+            } else Column {
                 choices.chunked(perLine).forEach { line ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         line.forEach { FilterButton(it, cell >= minimum + IconTokens.action) }
